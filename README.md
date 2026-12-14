@@ -143,7 +143,7 @@ If SpatialRT helps your research, please cite:
 ```bibtex
 @article{qin2026spatialrt,
   title   = {SpatialRT: Over 200x Acceleration for Photorealistic Embodied Simulation},
-  author  = {Qin, Xukun and Zhang, Pingrui and Wang, Haotian and Gao, Xianqiang and You, Zhongrui and Liu, Junli and Qu, Delin and Bao, Jiacheng and Yang, Haoran and Wang, Dong and Wang, Zhigang and Zhao, Bin},
+  author  = {Qin, Xukun and Zhang, Pingrui and Wang, Haotian and Gao, Xianqiang and You, Zhongrui and Liu, Junli and Qu, Delin and Bao, Jiacheng and Yang, Haoran and Li, Zhen and Wang, Dong and Wang, Zhigang and Zhao, Bin},
   journal = {arXiv preprint arXiv:2612.14607},
   year    = {2026}
 }
