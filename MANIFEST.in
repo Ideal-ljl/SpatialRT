@@ -1,3 +1,3 @@
-include LICENSE README.md CMakeLists.txt
+include LICENSE NOTICE CITATION.cff README.md README_zh.md CMakeLists.txt
 graft csrc
 global-exclude *.so *.dll *.o *.obj __pycache__ *.py[cod]
