@@ -1,0 +1,231 @@
+# Copyright 2026 The SpatialRT Team. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Rigorous CPU + CUDA GPU tests for SpatialRT Visual Domain Randomization (Visual DR)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import tempfile
+import unittest
+
+import numpy as np
+import torch
+
+import spatialrt
+from spatialrt import (
+    DynamicMeshRegistry,
+    GBufferSplitSpaceSensor,
+    SplitSpaceCameraCfg,
+    SplitSpaceSensor,
+    VisualDRCfg,
+    build_demo_arena_capsule,
+)
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "CUDA GPU required for Visual DR operator tests")
+class TestSpatialRTVisualDRGPU(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.dev = torch.device("cuda:0")
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls.cap_path = Path(cls._tmp.name) / "dr_test_arena.npz"
+        build_demo_arena_capsule(cls.cap_path, device=cls.dev, face_res=96)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._tmp.cleanup()
+
+    def _build_tabletop_registry(self) -> DynamicMeshRegistry:
+        reg = DynamicMeshRegistry()
+        reg.add_procedural_tabletop(size_xy_m=(1.10, 1.30), z_top_m=0.0, name="work_tabletop")
+        reg.add_cylinder_link(0.06, 0.36, color_rgb=(0.76, 0.78, 0.82), name="robot_arm_link")
+        reg.add_box_link((0.14, 0.14, 0.14), color_rgb=(0.90, 0.22, 0.15), name="target_cube")
+        return reg
+
+    def test_disabled_dr_is_bit_exact_with_baseline(self) -> None:
+        reg = self._build_tabletop_registry()
+        n = 8
+        cfg_base = SplitSpaceCameraCfg(capsule_path=self.cap_path, width=96, height=96, fov_deg=75.0)
+        cfg_off = SplitSpaceCameraCfg(
+            capsule_path=self.cap_path,
+            width=96,
+            height=96,
+            fov_deg=75.0,
+            visual_dr=VisualDRCfg(enabled=False),
+        )
+        s_base = SplitSpaceSensor(cfg_base, num_envs=n, device=self.dev, dynamic_meshes=reg)
+        s_off = SplitSpaceSensor(cfg_off, num_envs=n, device=self.dev, dynamic_meshes=reg)
+
+        pos = torch.zeros((n, 3), dtype=torch.float32, device=self.dev)
+        pos[:, 0] = -0.85
+        pos[:, 2] = 0.42
+        quat = torch.tensor([[0.9848, 0.0, 0.1736, 0.0]], device=self.dev).expand(n, 4).contiguous()
+        links = torch.zeros((n, 3, 7), dtype=torch.float32, device=self.dev)
+        links[:, :, 3] = 1.0
+        links[:, 0, :3] = torch.tensor([0.35, 0.0, 0.0], device=self.dev)
+        links[:, 1, :3] = torch.tensor([0.30, -0.15, 0.18], device=self.dev)
+        links[:, 2, :3] = torch.tensor([0.38, 0.12, 0.07], device=self.dev)
+
+        out_base = s_base.render_from_isaac_states(pos, quat, dynamic_link_states_w=links)
+        out_off = s_off.render_from_isaac_states(pos, quat, dynamic_link_states_w=links)
+        self.assertTrue(torch.equal(out_base, out_off))
+        self.assertIsNone(s_off.out_obs_rgbd_f16)
+        self.assertIsNone(s_base.data.fov_deg)
+        # Verify zero duplicate depth clamp tensor allocation when sensor post-DR is inactive
+        self.assertEqual(
+            s_base.data.output["clean_depth"].data_ptr(),
+            s_base.data.output["distance_to_image_plane"].data_ptr(),
+        )
+
+    def test_cross_65535_batch_rng_uniqueness(self) -> None:
+        """Regression test for >65,535 camera chunking: cam 0 and cam 65,535 must never collide in RNG."""
+        n_cams = 65536
+        for blur_hi in (0.0, 0.25):  # Covers both UseHalo=False and UseHalo=True kernel instantiations
+            dr_cfg = VisualDRCfg(
+                enabled=True,
+                seed=12345,
+                enable_photometric_dr=True,
+                exposure_gain_range=(1.0, 1.0),
+                white_balance_jitter=0.0,
+                brightness_jitter=0.0,
+                contrast_range=(1.0, 1.0),
+                gamma_range=(1.0, 1.0),
+                saturation_range=(1.0, 1.0),
+                hue_jitter_deg=0.0,
+                blur_range=(blur_hi, blur_hi),
+                vignette_range=(0.0, 0.0),
+                rgb_shot_noise_std=0.02,
+                rgb_read_noise_std=0.015,
+                enable_depth_dr=True,
+                depth_randomize_strength=False,
+                depth_noise_base_m=0.005,
+                depth_noise_quad_m=0.004,
+                depth_edge_dropout_prob=0.0,
+                depth_patch_dropout_prob=0.05,
+                depth_quant_step_m=0.0,
+            )
+            cfg = SplitSpaceCameraCfg(capsule_path=self.cap_path, width=16, height=16, fov_deg=75.0, visual_dr=dr_cfg)
+            sensor = SplitSpaceSensor(cfg, num_envs=n_cams, device=self.dev)
+
+            pos = torch.zeros((n_cams, 3), dtype=torch.float32, device=self.dev)
+            quat = torch.zeros((n_cams, 4), dtype=torch.float32, device=self.dev)
+            quat[:, 0] = 1.0
+
+            for _ in range(3):
+                obs = sensor.render_from_isaac_states(pos, quat)
+                c0 = obs[0]
+                c65535 = obs[65535]
+                diff_depth_px = int((c0[..., 3] != c65535[..., 3]).sum().item())
+                diff_rgb_px = int((c0[..., :3] != c65535[..., :3]).any(dim=-1).sum().item())
+                # Before cam_offset fix, diff_depth_px and diff_rgb_px were identically 0 (RNG seed collision)
+                self.assertGreater(diff_depth_px, 120)
+                self.assertGreater(diff_rgb_px, 200)
+            del sensor
+
+    def test_clean_ground_truth_depth_preserved_under_heavy_sensor_dr(self) -> None:
+        reg = self._build_tabletop_registry()
+        n = 8
+        dr_cfg = VisualDRCfg.tabletop_manipulation_preset(seed=77, include_depth_dr=True)
+        dr_cfg.depth_randomize_strength = False
+        dr_cfg.depth_edge_dropout_prob = 0.75
+        dr_cfg.depth_patch_dropout_prob = 0.10
+        cfg = SplitSpaceCameraCfg(capsule_path=self.cap_path, width=96, height=96, fov_deg=75.0, visual_dr=dr_cfg)
+        sensor = SplitSpaceSensor(cfg, num_envs=n, device=self.dev, dynamic_meshes=reg)
+
+        pos = torch.zeros((n, 3), dtype=torch.float32, device=self.dev)
+        pos[:, 0] = -0.80
+        pos[:, 2] = 0.45
+        quat = torch.tensor([[0.98, 0.0, 0.198, 0.0]], device=self.dev).expand(n, 4).contiguous()
+        links = torch.zeros((n, 3, 7), dtype=torch.float32, device=self.dev)
+        links[:, :, 3] = 1.0
+        links[:, 0, :3] = torch.tensor([0.35, 0.0, 0.0], device=self.dev)
+        links[:, 1, :3] = torch.tensor([0.28, -0.12, 0.18], device=self.dev)
+        links[:, 2, :3] = torch.tensor([0.36, 0.10, 0.07], device=self.dev)
+
+        obs = sensor.render_from_isaac_states(pos, quat, dynamic_link_states_w=links)
+        clean = sensor.data.output["clean_rgbd"]
+        clean_depth = sensor.data.output["clean_depth"]
+        obs_depth = sensor.data.output["distance_to_image_plane"]
+
+        # Clean depth must remain positive across valid scene surfaces (zero dropout pollution)
+        self.assertTrue(bool((clean_depth > 0.10).all()))
+        # Degraded observation depth must actually contain dropped-out zero pixels
+        zero_frac = float((obs_depth == 0.0).float().mean().item())
+        self.assertGreater(zero_frac, 0.03)
+        self.assertFalse(torch.equal(obs, clean))
+
+        # Exposed randomized intrinsics must match [N, 3, 3] camera matrix
+        self.assertEqual(sensor.data.intrinsic_matrices.shape, (n, 3, 3))
+        self.assertGreater(float(sensor.data.fov_deg.std().item()), 0.2)
+
+    def test_partial_async_reset_and_multicam_world_consistency(self) -> None:
+        reg = self._build_tabletop_registry()
+        # 4 worlds x 2 cameras/world = 8 camera streams
+        dr_cfg = VisualDRCfg.tabletop_manipulation_preset(seed=2026, include_depth_dr=False)
+        dr_cfg.rgb_shot_noise_std = 0.0
+        dr_cfg.rgb_read_noise_std = 0.0
+        cfg = SplitSpaceCameraCfg(
+            capsule_path=self.cap_path, width=64, height=64, fov_deg=78.0, cams_per_world=2, visual_dr=dr_cfg
+        )
+        sensor = SplitSpaceSensor(cfg, num_envs=8, device=self.dev, dynamic_meshes=reg)
+
+        mat_before = sensor.visual_dr.link_mat_dr.clone()
+        tbl_before = sensor.visual_dr.world_table_dr.clone()
+        intr_before = sensor.visual_dr.cam_intrinsics.clone()
+
+        # Reset ONLY worlds [1, 3]; worlds [0, 2] (cameras 0,1 and 4,5) must stay completely unchanged
+        sensor.reset(env_ids=[1, 3])
+        mat_after = sensor.visual_dr.link_mat_dr
+        tbl_after = sensor.visual_dr.world_table_dr
+        intr_after = sensor.visual_dr.cam_intrinsics
+
+        self.assertTrue(torch.equal(mat_before[0], mat_after[0]))
+        self.assertTrue(torch.equal(mat_before[2], mat_after[2]))
+        self.assertFalse(torch.equal(mat_before[1], mat_after[1]))
+        self.assertFalse(torch.equal(tbl_before[3], tbl_after[3]))
+
+        self.assertTrue(torch.equal(intr_before[0:2], intr_after[0:2]))
+        self.assertTrue(torch.equal(intr_before[4:6], intr_after[4:6]))
+        self.assertFalse(torch.equal(intr_before[2:4], intr_after[2:4]))
+
+        # Deterministic seed reset must reproduce exact DR parameters
+        sensor.reset(seed=999)
+        snap1 = sensor.visual_dr.link_mat_dr.clone()
+        sensor.reset(env_ids=[0, 1, 2])
+        sensor.reset(seed=999)
+        snap2 = sensor.visual_dr.link_mat_dr.clone()
+        self.assertTrue(torch.equal(snap1, snap2))
+
+    def test_mode_a_gbuffer_guards_cam_geom_dr_and_supports_material_sensor_dr(self) -> None:
+        reg = self._build_tabletop_registry()
+        bg_rgb = np.full((1, 64, 64, 3), 140, dtype=np.uint8)
+        bg_depth = np.full((1, 64, 64), 240.0, dtype=np.float32)
+
+        bad_dr = VisualDRCfg(enabled=True, fov_jitter_deg=4.0)
+        with self.assertRaises(ValueError):
+            GBufferSplitSpaceSensor(reg, bg_rgb, bg_depth, max_envs=4, visual_dr=bad_dr, device=self.dev)
+
+        good_dr = VisualDRCfg(
+            enabled=True,
+            seed=11,
+            enable_link_material_dr=True,
+            full_color_link_names=("cube",),
+            enable_tabletop_dr=True,
+            enable_photometric_dr=True,
+            enable_depth_dr=True,
+        )
+        gsensor = GBufferSplitSpaceSensor(reg, bg_rgb, bg_depth, max_envs=4, visual_dr=good_dr, device=self.dev)
+        poses = torch.zeros((4, 3, 7), dtype=torch.float32, device=self.dev)
+        poses[:, :, 6] = 1.0
+        poses[:, 0, :3] = torch.tensor([45.0, 0.0, 0.0], device=self.dev)
+        poses[:, 2, :3] = torch.tensor([45.0, 0.0, 8.0], device=self.dev)
+        cams = torch.tensor([[-40.0, 0.0, 40.0, -22.0, 0.0, 0.0]], device=self.dev).expand(4, 6).contiguous()
+
+        obs = gsensor.render(poses, cams, rgbd=True)
+        self.assertEqual(obs.shape, (4, 64, 64, 4))
+        # Clean buffer in out_rgbd_f16 must remain distinct from degraded obs buffer
+        self.assertFalse(torch.equal(obs, gsensor.out_rgbd_f16[:4]))
+
+
+if __name__ == "__main__":
+    unittest.main()

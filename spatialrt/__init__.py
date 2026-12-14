@@ -40,6 +40,7 @@ if TYPE_CHECKING:
         SplitSpaceCameraCfg,
         SplitSpaceSensor,
     )
+    from .ops.visual_dr import VisualDRCfg, VisualDRController
     from .world.capsule import SceneCapsule
     from .world.mutator import WorldMutator
 
@@ -54,6 +55,8 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "GBufferSplitSpaceSensor": (".ops.splitspace", "GBufferSplitSpaceSensor"),
     "RoboLabCameraCfg": (".ops.splitspace", "RoboLabCameraCfg"),
     "RoboLabCudaCamera": (".ops.splitspace", "RoboLabCudaCamera"),
+    "VisualDRCfg": (".ops.visual_dr", "VisualDRCfg"),
+    "VisualDRController": (".ops.visual_dr", "VisualDRController"),
     # Scene Capsules & WorldMutator
     "SceneCapsule": (".world.capsule", "SceneCapsule"),
     "WorldMutator": (".world.mutator", "WorldMutator"),
