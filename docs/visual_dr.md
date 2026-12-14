@@ -1,6 +1,9 @@
 # Visual Domain Randomization (`VisualDRCfg`) for Pixel-E2E Sim-to-Real
 
-SpatialRT provides a GPU-vectorized **Visual Domain Randomization (`VisualDRCfg`)** subsystem designed for pixel-to-action end-to-end (`pixel-e2e`) RL, visuomotor imitation learning, and VLA post-training while preserving $O(1)$ static scene memory and zero overhead when disabled.
+SpatialRT provides a GPU-vectorized **Visual Domain Randomization (`VisualDRCfg`)** subsystem designed for pixel-to-action end-to-end (`pixel-e2e`) RL, visuomotor imitation learning, and VLA post-training while preserving $O(1)$ static scene memory.
+
+- **Default Off (`visual_dr=None`)**: **0% performance overhead** and **0 MiB extra VRAM** (bit-exact with the unrandomized fast path).
+- **Full Visual DR Enabled**: Introduces a slight rendering throughput drop, but **adds only ~10% (`10.2%–10.6%`) to end-to-end closed-loop `pixel-e2e` training wall-clock time** while lifting unseen Sim-to-Real OOD visuomotor reaching accuracy from **`2.60%` to `88.28%`**.
 
 ---
 
@@ -47,21 +50,48 @@ cfg = SplitSpaceCameraCfg(
 )
 sensor = SplitSpaceSensor(cfg=cfg, num_envs=4096, device="cuda:0", dynamic_meshes=reg)
 
-# Asynchronous episode reset: only resample terminated environments [3, 17, 42]
+# Asynchronous episode reset: `env_ids` always indexes worlds [0, num_worlds).
+# Unselected worlds keep their episode-constant parameters and ongoing per-camera noise frame sequence untouched.
+# (For multi-camera rigs with `cams_per_world > 1`, pass `cam_ids=...` to reset individual camera streams.)
 sensor.reset(env_ids=torch.tensor([3, 17, 42], device="cuda:0"))
 
 # Render policy observation while keeping uncorrupted geometric depth for privileged critics
 obs_rgbd = sensor.render_from_isaac_states(base_pos, base_quat, dynamic_link_states_w=link_states)
-policy_rgb = sensor.data.output["rgb"]
-policy_depth = sensor.data.output["distance_to_image_plane"]
-oracle_clean_depth = sensor.data.output["clean_depth"]
-cam_K = sensor.data.intrinsic_matrices  # [4096, 3, 3] synchronized intrinsics
+policy_rgb = sensor.data.output["rgb"]                        # Use this for pure-RGB pixel-e2e policies
+policy_depth = sensor.data.output["distance_to_image_plane"]  # Degraded stereo/structured-light depth
+oracle_clean_depth = sensor.data.output["clean_depth"]        # Uncorrupted geometric depth for critics/rewards
+cam_K = sensor.data.intrinsic_matrices                        # [4096, 3, 3] synchronized intrinsics
+
+# For indoor/outdoor RGB-D navigation, UAV flight, or legged locomotion (no tabletop mesh needed):
+nav_dr = VisualDRCfg.navigation_rgbd_preset(seed=42, include_photometric_dr=True, include_depth_dr=True)
 ```
 
 ---
 
-## Capability Boundaries
+## Measured Overhead & Closed-Loop Pixel-E2E Validation
 
+### 1. Practical End-to-End `Pixel-E2E` Training Overhead (~10%)
+
+In coupled closed-loop `pixel-e2e` training (`256` parallel 11-link articulated worlds at `64×64` RGB-D with asynchronous per-episode resets, CNN+MLP forward/backward updates, and replay buffer writes), enabling **Full 3D + Photometric + Stereo Depth Visual DR** slows overall training by **only ~10%**:
+
+| Platform | `No-DR` Training Time | `Full Visual DR` Training Time | **End-to-End Training Overhead** | Unseen Full-OOD Reaching Success |
+| :--- | :---: | :---: | :---: | :---: |
+| **`NVIDIA A800-SXM4-80GB`** (3 seeds × 900 steps) | `18.99 s` (`12,130 steps/s`) | `21.00 s` (`10,973 steps/s`) | **`+10.6%`** (`-9.5%` steps/s) | `2.60 ± 1.76%` → **`88.28 ± 1.59%`** |
+| **`RTX 4060 Laptop GPU`** (900 steps, 1,024 eval eps) | `76.62 s` (`3,007 steps/s`) | `84.45 s` (`2,728 steps/s`) | **`+10.2%`** (`-9.3%` steps/s) | `2.83%` → **`87.50%`** |
+
+### 2. Isolated Pure-Rendering Throughput Breakdown by DR Tier
+
+When benchmarking raw camera rendering in isolation without neural network training updates:
+- **Default Off (`visual_dr=None` / `enabled=False`)**: Near-lossless parity with unrandomized `main` (`-0.09%` static / `-0.13%` dynamic across 10 interleaved `AB/BA` pairs on `A800-SXM4-80GB`, `+0.000 MiB` extra PyTorch VRAM, bit-exact FP16 output).
+- **3D Geometric & Material DR Only (`P0`)**: **`~1%` drop** on A800 (`-0.67%` on `11-Link 128×128 @ N=8,192` at `192.8K FPS`; `-1.33%` on `Static 80×80 @ N=65,535` at `637.3K FPS`), adding `< 5 MiB` parameter tables.
+- **3D DR + Fast Single-Pass Photometric DR (`P0 + photo`, no `3×3` blur)**: **`~9%–11%` drop** on A800 (`-8.77%` dynamic at `177.1K FPS`; `-11.28%` static at `573.0K FPS`), allocating a dedicated `[N_cams, H, W, 4]` FP16 observation buffer so `clean_rgbd` stays untouched.
+- **Full 3D + Dual-Buffer Photometric + `3×3` Blur & Stereo Depth Dropout (`P0 + P1`)**: **`~17%–21%` isolated render drop** on A800 (`-16.72%` on `11-Link 128×128 @ N=8,192`, still sustaining **`161.7K FPS`**; `-20.90%` on `Static 80×80 @ N=65,535`, sustaining **`510.9K FPS`**; `~-22%–24%` on `RTX 4060 Laptop`).
+
+### 3. Capability Boundaries & API Notes
+
+- **Reset & Low-Level `render_raw_cuda` Semantics**:
+  - `sensor.reset(env_ids=..., seed=...)` treats `env_ids` strictly as world indices in `[0, num_worlds)` (raising `IndexError` on out-of-range indices); pass `cam_ids=...` to reset specific camera streams in multi-camera rigs. Empty index sets are strict no-ops, and partial resets with or without `seed` never rewind or perturb unselected cameras' per-frame noise sequences.
+  - Pure-RGB policies should read `sensor.data.output["rgb"]` after `render_from_isaac_states(...)`; low-level `render_raw_cuda(..., rgbd=False)` outputs raw 3D-rendered `uint8` RGB directly and skips the FP16 sensor post-DR pass.
 - **Static Capsule Radiance**: Because static scene probes store pre-baked global illumination (`sRGB + radial depth`), global photometric adjustments (exposure, white balance, contrast, hue/saturation) modulate the full frame uniformly, while 3D albedo/texture replacement and directional relighting apply specifically to dynamic links, movable distractors, and procedural tabletops without re-baking static architecture shadows.
 - **Parameterized Depth Model**: The depth degradation pass models range deadzones, quadratic stereo disparity noise, silhouette discontinuity dropouts, and coarse speckle patches; material-dependent optical failures on transparent glass or mirror-specular static surfaces are not physically ray-traced in this pass.
 - **Validation Scope**: Included `benchmarks/exp_pixel_e2e_visual_dr_ablation.py` evaluates **simulated closed-loop RGB-D visuomotor end-effector reaching** trained via online DAgger expert-velocity supervision across kinematic articulated links; contact-rich physical grasping, model-free RL policy optimization, and physical robot hardware deployment should be validated separately per target platform.

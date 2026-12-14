@@ -226,6 +226,120 @@ class TestSpatialRTVisualDRGPU(unittest.TestCase):
         # Clean buffer in out_rgbd_f16 must remain distinct from degraded obs buffer
         self.assertFalse(torch.equal(obs, gsensor.out_rgbd_f16[:4]))
 
+    def test_gbuffer_legacy_positional_device_arg(self) -> None:
+        """Regression test: 8th positional argument `device` in GBufferSplitSpaceSensor must stay backward-compatible."""
+        reg = self._build_tabletop_registry()
+        bg_rgb = np.full((1, 32, 32, 3), 120, dtype=np.uint8)
+        bg_depth = np.full((1, 32, 32), 220.0, dtype=np.float32)
+
+        gsensor_legacy = GBufferSplitSpaceSensor(reg, bg_rgb, bg_depth, 4, 78.0, 0.96, 1, str(self.dev))
+        poses = torch.zeros((4, 3, 7), dtype=torch.float32, device=self.dev)
+        poses[:, :, 6] = 1.0
+        cams = torch.tensor([[-40.0, 0.0, 40.0, -22.0, 0.0, 0.0]], device=self.dev).expand(4, 6).contiguous()
+        out_legacy = gsensor_legacy.render(poses, cams, rgbd=True)
+        self.assertEqual(out_legacy.shape, (4, 32, 32, 4))
+
+        dr_cfg = VisualDRCfg(enabled=True, seed=21, enable_link_material_dr=True, enable_photometric_dr=True)
+        gsensor_kw = GBufferSplitSpaceSensor(
+            reg, bg_rgb, bg_depth, 4, 78.0, 0.96, 1, str(self.dev), max_depth_m=15.0, visual_dr=dr_cfg
+        )
+        out_kw = gsensor_kw.render(poses, cams, rgbd=True)
+        self.assertEqual(out_kw.shape, (4, 32, 32, 4))
+
+    def test_reset_seed_isolation_and_empty_noop(self) -> None:
+        """Regression test: partial/empty `reset(..., seed=...)` must not disturb unselected cameras' noise stream,
+        and full `reset(seed=...)` must change pixel-level sensor noise even when depth strength is fixed.
+        """
+        dr_cfg = VisualDRCfg(
+            enabled=True,
+            seed=100,
+            enable_depth_dr=True,
+            depth_randomize_strength=False,
+            depth_noise_base_m=0.003,
+            depth_noise_quad_m=0.006,
+            depth_edge_dropout_prob=0.0,
+            depth_patch_dropout_prob=0.06,
+            enable_photometric_dr=False,
+        )
+        cfg = SplitSpaceCameraCfg(capsule_path=self.cap_path, width=16, height=16, visual_dr=dr_cfg)
+        sensor = SplitSpaceSensor(cfg, num_envs=4, device=self.dev)
+        cam_pos = torch.tensor([[0.0, 0.0, 1.5]], device=self.dev).expand(4, 3).contiguous()
+        cam_quat = torch.tensor([[1.0, 0.0, 0.0, 0.0]], device=self.dev).expand(4, 4).contiguous()
+
+        # Control 3-frame rollout from seed=100
+        sensor.reset(seed=100)
+        f1 = sensor.render_from_isaac_states(cam_pos, cam_quat)[..., 3].clone()
+        _ = sensor.render_from_isaac_states(cam_pos, cam_quat)
+        f3_ctrl = sensor.render_from_isaac_states(cam_pos, cam_quat)[..., 3].clone()
+        self.assertFalse(torch.equal(f1[0], f3_ctrl[0]))
+
+        # 1. Unseeded partial reset of env [1] must leave env 0's frame-3 noise bit-exact
+        sensor.reset(seed=100)
+        _ = sensor.render_from_isaac_states(cam_pos, cam_quat)
+        _ = sensor.render_from_isaac_states(cam_pos, cam_quat)
+        sensor.reset([1])
+        f3_part_unseeded = sensor.render_from_isaac_states(cam_pos, cam_quat)[..., 3].clone()
+        self.assertTrue(torch.equal(f3_part_unseeded[0], f3_ctrl[0]))
+        self.assertTrue(torch.equal(f3_part_unseeded[2], f3_ctrl[2]))
+        self.assertFalse(torch.equal(f3_part_unseeded[1], f3_ctrl[1]))
+
+        # 2. Seeded partial reset `reset([1], seed=333)` must ALSO keep env 0/2/3 bit-exact with f3_ctrl
+        sensor.reset(seed=100)
+        _ = sensor.render_from_isaac_states(cam_pos, cam_quat)
+        _ = sensor.render_from_isaac_states(cam_pos, cam_quat)
+        sensor.reset([1], seed=333)
+        f3_part_seeded = sensor.render_from_isaac_states(cam_pos, cam_quat)[..., 3].clone()
+        self.assertTrue(torch.equal(f3_part_seeded[0], f3_ctrl[0]))
+        self.assertTrue(torch.equal(f3_part_seeded[2], f3_ctrl[2]))
+        self.assertTrue(torch.equal(f3_part_seeded[3], f3_ctrl[3]))
+        self.assertFalse(torch.equal(f3_part_seeded[1], f3_ctrl[1]))
+
+        # 3. Empty `reset([], seed=333)` and `reset(cam_ids=[], seed=333)` must be strict no-ops
+        sensor.reset(seed=100)
+        _ = sensor.render_from_isaac_states(cam_pos, cam_quat)
+        _ = sensor.render_from_isaac_states(cam_pos, cam_quat)
+        sensor.reset([], seed=333)
+        sensor.reset(cam_ids=[], seed=444)
+        f3_empty = sensor.render_from_isaac_states(cam_pos, cam_quat)[..., 3].clone()
+        self.assertTrue(torch.equal(f3_empty, f3_ctrl))
+
+        # 4. Full-batch `reset(seed=111)` vs `reset(seed=222)` must produce distinct noise, and seed=111 must replay bit-exact
+        sensor.reset(seed=111)
+        seq_111_a = torch.stack([sensor.render_from_isaac_states(cam_pos, cam_quat)[..., 3].clone() for _ in range(3)])
+        sensor.reset(seed=222)
+        seq_222 = torch.stack([sensor.render_from_isaac_states(cam_pos, cam_quat)[..., 3].clone() for _ in range(3)])
+        sensor.reset(seed=111)
+        seq_111_b = torch.stack([sensor.render_from_isaac_states(cam_pos, cam_quat)[..., 3].clone() for _ in range(3)])
+        self.assertFalse(torch.equal(seq_111_a, seq_222))
+        self.assertTrue(torch.equal(seq_111_a, seq_111_b))
+
+    def test_multicam_explicit_env_ids_vs_cam_ids(self) -> None:
+        """Regression test: `env_ids` strictly indexes worlds `[0, num_worlds)` while `cam_ids` indexes cameras `[0, num_cams)`."""
+        reg = self._build_tabletop_registry()
+        dr_cfg = VisualDRCfg.tabletop_manipulation_preset(seed=55)
+        cfg = SplitSpaceCameraCfg(capsule_path=self.cap_path, width=32, height=32, cams_per_world=2, visual_dr=dr_cfg)
+        sensor = SplitSpaceSensor(cfg, num_envs=8, device=self.dev, dynamic_meshes=reg)
+
+        with self.assertRaises(IndexError):
+            sensor.reset([1, 5])  # 4 worlds [0..3], so world index 5 must raise IndexError instead of guessing cam_ids
+        with self.assertRaises(IndexError):
+            sensor.reset([-1])
+        with self.assertRaises(IndexError):
+            sensor.reset(cam_ids=[8])
+        with self.assertRaises(ValueError):
+            sensor.reset([1], cam_ids=[1])
+
+        mat_before = sensor.visual_dr.link_mat_dr.clone()
+        intr_before = sensor.visual_dr.cam_intrinsics.clone()
+        sensor.reset(cam_ids=[1, 5], seed=777)
+
+        # Camera-only reset updates only cameras [1, 5] and leaves world-shared link materials untouched
+        self.assertTrue(torch.equal(sensor.visual_dr.link_mat_dr, mat_before))
+        for cid in (0, 2, 3, 4, 6, 7):
+            self.assertTrue(torch.equal(sensor.visual_dr.cam_intrinsics[cid], intr_before[cid]))
+        self.assertFalse(torch.equal(sensor.visual_dr.cam_intrinsics[1], intr_before[1]))
+        self.assertFalse(torch.equal(sensor.visual_dr.cam_intrinsics[5], intr_before[5]))
+
 
 if __name__ == "__main__":
     unittest.main()

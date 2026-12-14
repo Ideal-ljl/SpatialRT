@@ -653,10 +653,16 @@ def main() -> None:
         suite_agg: dict[str, dict] = {}
         for s in suites:
             sr = [r["eval"][s]["success_rate_pct"] for r in sub]
+            fr = [r["eval"][s]["final_step_success_pct"] for r in sub]
+            l5 = [r["eval"][s]["last5_hold_success_pct"] for r in sub]
             er = [r["eval"][s]["mean_final_err_cm"] for r in sub]
             suite_agg[s] = {
                 "success_mean_pct": round(float(np.mean(sr)), 2),
                 "success_std_pct": round(float(np.std(sr)), 2),
+                "final_step_mean_pct": round(float(np.mean(fr)), 2),
+                "final_step_std_pct": round(float(np.std(fr)), 2),
+                "last5_hold_mean_pct": round(float(np.mean(l5)), 2),
+                "last5_hold_std_pct": round(float(np.std(l5)), 2),
                 "err_mean_cm": round(float(np.mean(er)), 2),
                 "err_std_cm": round(float(np.std(er)), 2),
             }

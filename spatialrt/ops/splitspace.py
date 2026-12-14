@@ -300,7 +300,7 @@ class SplitSpaceSensor:
 
         self._fn_sensor_dr = self.lib.spatialrt_cuda_apply_sensor_dr_batch
         self._fn_sensor_dr.argtypes = (
-            [ctypes.c_void_p] * 4
+            [ctypes.c_void_p] * 6
             + [ctypes.c_int] * 7
             + [ctypes.c_uint64, ctypes.c_uint32, ctypes.c_void_p]
         )
@@ -473,9 +473,10 @@ class SplitSpaceSensor:
             self.data.fov_deg = self.visual_dr.fov_deg_eff
             self.data.intrinsic_matrices = self.visual_dr.build_intrinsic_matrices()
 
-    def reset(self, env_ids=None, *args, seed: int | None = None, **kwargs) -> None:
+    def reset(self, env_ids=None, seed: int | None = None, *args, cam_ids=None, **kwargs) -> None:
         if self.visual_dr is not None:
-            self.visual_dr.reset(env_ids=env_ids, seed=seed)
+            seed_val = int(seed) if (isinstance(seed, int) and not isinstance(seed, bool)) else None
+            self.visual_dr.reset(env_ids=env_ids, seed=seed_val, cam_ids=cam_ids)
             self._sync_camera_data_intrinsics()
 
     def update(self, dt: float = 0.0, force_recompute: bool = False, *args, **kwargs) -> None:
@@ -580,20 +581,23 @@ class SplitSpaceSensor:
         en_photo = 1 if (cfg_dr.enable_photometric_dr and dr.photo_params is not None) else 0
         en_depth = 1 if (cfg_dr.enable_depth_dr and dr.depth_params is not None) else 0
         need_halo = 1 if cfg_dr.needs_halo_tile else 0
-        seed_u64 = int(cfg_dr.seed) & 0xFFFFFFFFFFFFFFFF
+        seed_u64 = int(dr.active_seed) & 0xFFFFFFFFFFFFFFFF
         f_idx = int(dr.frame_idx) & 0xFFFFFFFF
-        dr.frame_idx += 1
 
         max_grid = CUDA_MAX_GRID_Y
         for s in range(0, n_cams, max_grid):
             e = min(n_cams, s + max_grid)
             pp_ptr = dr.photo_params[s:e].data_ptr() if (en_photo and dr.photo_params is not None) else 0
             dp_ptr = dr.depth_params[s:e].data_ptr() if (en_depth and dr.depth_params is not None) else 0
+            bs_ptr = dr.cam_base_seeds[s:e].data_ptr() if dr.cam_base_seeds is not None else 0
+            fi_ptr = dr.cam_frame_indices[s:e].data_ptr() if dr.cam_frame_indices is not None else 0
             err = self._fn_sensor_dr(
                 clean_rgbd[s:e].data_ptr(),
                 obs_buf[s:e].data_ptr(),
                 pp_ptr,
                 dp_ptr,
+                bs_ptr,
+                fi_ptr,
                 e - s,
                 self.W,
                 self.H,
@@ -607,6 +611,9 @@ class SplitSpaceSensor:
             )
             if err != 0:
                 raise RuntimeError(f"SpatialRT Sensor Post-DR CUDA kernel failed with cudaError_t={err}")
+        dr.frame_idx += 1
+        if dr.cam_frame_indices is not None:
+            dr.cam_frame_indices[:n_cams].add_(1)
         return obs_buf
 
     def render_raw_cuda(
@@ -617,7 +624,11 @@ class SplitSpaceSensor:
         cams_per_world: int | None = None,
         apply_sensor_dr: bool = True,
     ) -> torch.Tensor:
-        """Direct low-level CUDA launch with `[N_cams, 6]` camera poses and `[N_worlds, L, 7]` link poses."""
+        """Direct low-level CUDA launch with `[N_cams, 6]` camera poses and `[N_worlds, L, 7]` link poses.
+
+        Note: Decoupled FP16 sensor post-DR (`enable_photometric_dr` / `enable_depth_dr`) runs when
+        `rgbd=True` and `apply_sensor_dr=True`; `rgbd=False` outputs raw 3D-rendered `uint8` RGB directly.
+        """
         n_cams = int(cam_deg_gpu.shape[0])
         assert n_cams <= self.num_envs, f"Requested n_cams={n_cams} > max_envs={self.num_envs}"
         k_cams = int(cams_per_world if cams_per_world is not None else self.cams_per_world)
@@ -842,9 +853,10 @@ class GBufferSplitSpaceSensor:
         fov_deg: float = 78.0,
         exposure_scale: float = 0.96,
         cams_per_world: int = 1,
+        device: str | torch.device = "cuda:0",
+        *,
         max_depth_m: float = 25.0,
         visual_dr: VisualDRCfg | None = None,
-        device: str | torch.device = "cuda:0",
     ) -> None:
         self.dev = torch.device(device)
         lib_path = ensure_spatialrt_cuda_lib(self.dev)
@@ -867,7 +879,7 @@ class GBufferSplitSpaceSensor:
 
         self._fn_sensor_dr = self.lib.spatialrt_cuda_apply_sensor_dr_batch
         self._fn_sensor_dr.argtypes = (
-            [ctypes.c_void_p] * 4
+            [ctypes.c_void_p] * 6
             + [ctypes.c_int] * 7
             + [ctypes.c_uint64, ctypes.c_uint32, ctypes.c_void_p]
         )
@@ -946,9 +958,9 @@ class GBufferSplitSpaceSensor:
                         (self.max_envs, self.H, self.W, 4), dtype=torch.float16, device=self.dev
                     )
 
-    def reset(self, env_ids=None, *, seed: int | None = None) -> None:
+    def reset(self, env_ids=None, seed: int | None = None, *, cam_ids=None) -> None:
         if self.visual_dr is not None:
-            self.visual_dr.reset(env_ids=env_ids, seed=seed)
+            self.visual_dr.reset(env_ids=env_ids, seed=seed, cam_ids=cam_ids)
 
     def render(
         self,
@@ -1091,18 +1103,21 @@ class GBufferSplitSpaceSensor:
             en_photo = 1 if (cfg_dr.enable_photometric_dr and dr.photo_params is not None) else 0
             en_depth = 1 if (cfg_dr.enable_depth_dr and dr.depth_params is not None) else 0
             need_halo = 1 if cfg_dr.needs_halo_tile else 0
-            seed_u64 = int(cfg_dr.seed) & 0xFFFFFFFFFFFFFFFF
+            seed_u64 = int(dr.active_seed) & 0xFFFFFFFFFFFFFFFF
             f_idx = int(dr.frame_idx) & 0xFFFFFFFF
-            dr.frame_idx += 1
             for s in range(0, n_cams, CUDA_MAX_GRID_Y):
                 e = min(n_cams, s + CUDA_MAX_GRID_Y)
                 pp_ptr = dr.photo_params[s:e].data_ptr() if (en_photo and dr.photo_params is not None) else 0
                 dp_ptr = dr.depth_params[s:e].data_ptr() if (en_depth and dr.depth_params is not None) else 0
+                bs_ptr = dr.cam_base_seeds[s:e].data_ptr() if dr.cam_base_seeds is not None else 0
+                fi_ptr = dr.cam_frame_indices[s:e].data_ptr() if dr.cam_frame_indices is not None else 0
                 err = self._fn_sensor_dr(
                     out_buf[s:e].data_ptr(),
                     obs_buf[s:e].data_ptr(),
                     pp_ptr,
                     dp_ptr,
+                    bs_ptr,
+                    fi_ptr,
                     e - s,
                     self.W,
                     self.H,
@@ -1116,6 +1131,9 @@ class GBufferSplitSpaceSensor:
                 )
                 if err != 0:
                     raise RuntimeError(f"SpatialRT GBuffer Sensor Post-DR CUDA kernel failed with cudaError_t={err}")
+            dr.frame_idx += 1
+            if dr.cam_frame_indices is not None:
+                dr.cam_frame_indices[:n_cams].add_(1)
             return obs_buf
         return out_buf
 

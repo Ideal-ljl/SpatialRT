@@ -38,6 +38,16 @@ def _rpy_deg_to_quat_wxyz(rpy_deg: torch.Tensor) -> torch.Tensor:
     return F.normalize(torch.stack([qw, qx, qy, qz], dim=-1), dim=-1)
 
 
+def _derive_cam_seeds(seed_val: int, cam_indices: torch.Tensor) -> torch.Tensor:
+    """Derives deterministic 64-bit per-camera RNG base seeds from `seed_val` and global `cam_indices`."""
+    z = (int(seed_val) + 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
+    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
+    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
+    z = (z ^ (z >> 31)) & 0x7FFFFFFFFFFFFFFF
+    c = cam_indices.to(dtype=torch.int64)
+    return (c * 1099511628211 + 1469598103934665603) ^ z
+
+
 @dataclass
 class VisualDRCfg:
     """Configuration for GPU-vectorized Visual Domain Randomization.
@@ -229,8 +239,9 @@ class VisualDRController:
         self.default_max_depth_m = float(max_depth_m)
         self.dev = device
 
+        self.active_seed: int = int(cfg.seed)
         self.gen = torch.Generator(device=self.dev)
-        self.gen.manual_seed(int(cfg.seed))
+        self.gen.manual_seed(self.active_seed)
         self.frame_idx: int = 0
 
         # Resolve which dynamic links use full RGB override vs multiplicative vertex-color tint
@@ -279,105 +290,165 @@ class VisualDRController:
         if cfg.enable_depth_dr:
             self.depth_params = torch.empty((self.num_cams, 8), dtype=torch.float32, device=self.dev)
 
-        # Initial full-batch episode sample
-        self.reset(env_ids=None)
+        self.cam_base_seeds: torch.Tensor | None = None
+        self.cam_frame_indices: torch.Tensor | None = None
+        if cfg.has_sensor_post_dr:
+            all_c = torch.arange(self.num_cams, dtype=torch.int64, device=self.dev)
+            self.cam_base_seeds = _derive_cam_seeds(self.active_seed, all_c)
+            self.cam_frame_indices = torch.zeros((self.num_cams,), dtype=torch.int32, device=self.dev)
 
-    def _u(self, shape: tuple[int, ...], lo: float, hi: float) -> torch.Tensor:
+        # Initial full-batch episode sample
+        self.reset(env_ids=None, seed=self.active_seed)
+
+    def _u(self, shape: tuple[int, ...], lo: float, hi: float, gen: torch.Generator | None = None) -> torch.Tensor:
         if lo == hi:
             return torch.full(shape, float(lo), dtype=torch.float32, device=self.dev)
-        return torch.empty(shape, dtype=torch.float32, device=self.dev).uniform_(float(lo), float(hi), generator=self.gen)
+        g = self.gen if gen is None else gen
+        return torch.empty(shape, dtype=torch.float32, device=self.dev).uniform_(float(lo), float(hi), generator=g)
 
     def _resolve_world_and_cam_ids(
-        self, env_ids: torch.Tensor | Sequence[int] | None
-    ) -> tuple[torch.Tensor | slice, torch.Tensor | slice, int, int]:
-        if env_ids is None:
-            return slice(None), slice(None), self.num_worlds, self.num_cams
+        self,
+        env_ids: torch.Tensor | Sequence[int] | None,
+        cam_ids: torch.Tensor | Sequence[int] | None = None,
+    ) -> tuple[torch.Tensor | slice | None, torch.Tensor | slice, torch.Tensor | None, int, int, bool]:
+        if env_ids is not None and cam_ids is not None:
+            raise ValueError("Pass either `env_ids` (world indices) or `cam_ids` (camera-stream indices), not both.")
 
+        if env_ids is None and cam_ids is None:
+            return slice(None), slice(None), None, self.num_worlds, self.num_cams, True
+
+        if cam_ids is not None:
+            if isinstance(cam_ids, torch.Tensor):
+                c_t = cam_ids.to(device=self.dev, dtype=torch.long).reshape(-1)
+            else:
+                c_t = torch.tensor(list(cam_ids), dtype=torch.long, device=self.dev).reshape(-1)
+            if c_t.numel() == 0:
+                return None, c_t, c_t, 0, 0, False
+            c_min, c_max = int(c_t.min().item()), int(c_t.max().item())
+            if c_min < 0 or c_max >= self.num_cams:
+                raise IndexError(f"`cam_ids` out of range [0, {self.num_cams}): got min={c_min}, max={c_max}")
+            return None, c_t, c_t, 0, int(c_t.numel()), False
+
+        assert env_ids is not None
         if isinstance(env_ids, torch.Tensor):
-            ids = env_ids.to(device=self.dev, dtype=torch.long).reshape(-1)
+            w_t = env_ids.to(device=self.dev, dtype=torch.long).reshape(-1)
         else:
-            ids = torch.tensor(list(env_ids), dtype=torch.long, device=self.dev).reshape(-1)
-        if ids.numel() == 0:
-            return ids, ids, 0, 0
+            w_t = torch.tensor(list(env_ids), dtype=torch.long, device=self.dev).reshape(-1)
+        if w_t.numel() == 0:
+            return w_t, w_t, w_t, 0, 0, False
 
+        w_min, w_max = int(w_t.min().item()), int(w_t.max().item())
+        if w_min < 0 or w_max >= self.num_worlds:
+            raise IndexError(
+                f"`env_ids` must be world indices in [0, {self.num_worlds}): got min={w_min}, max={w_max}. "
+                f"To reset individual camera streams in [0, {self.num_cams}), pass `cam_ids=...`."
+            )
         if self.cams_per_world == 1:
-            return ids, ids, int(ids.numel()), int(ids.numel())
-
-        # Support both world-indexed env_ids (< num_worlds) and explicit camera-stream indices
-        if int(ids.max().item()) < self.num_worlds:
-            world_ids = ids
-            offsets = torch.arange(self.cams_per_world, dtype=torch.long, device=self.dev)
-            cam_ids = (world_ids.unsqueeze(1) * self.cams_per_world + offsets.unsqueeze(0)).reshape(-1)
+            c_t = w_t
         else:
-            cam_ids = ids
-            world_ids = torch.unique(cam_ids // self.cams_per_world)
-        return world_ids, cam_ids, int(world_ids.numel()), int(cam_ids.numel())
+            offsets = torch.arange(self.cams_per_world, dtype=torch.long, device=self.dev)
+            c_t = (w_t.unsqueeze(1) * self.cams_per_world + offsets.unsqueeze(0)).reshape(-1)
+        return w_t, c_t, c_t, int(w_t.numel()), int(c_t.numel()), False
 
-    def reset(self, env_ids: torch.Tensor | Sequence[int] | None = None, seed: int | None = None) -> None:
-        """Resamples episode-constant DR parameters for `env_ids` (all envs when `env_ids=None`)."""
-        if seed is not None:
-            self.gen.manual_seed(int(seed))
-            self.frame_idx = 0
-
-        w_idx, c_idx, nw, nc = self._resolve_world_and_cam_ids(env_ids)
-        if nw == 0 or nc == 0:
+    def reset(
+        self,
+        env_ids: torch.Tensor | Sequence[int] | None = None,
+        seed: int | None = None,
+        *,
+        cam_ids: torch.Tensor | Sequence[int] | None = None,
+    ) -> None:
+        """Resamples episode-constant DR parameters for worlds `env_ids` or cameras `cam_ids`."""
+        w_idx, c_idx, c_tensor, nw, nc, is_full = self._resolve_world_and_cam_ids(env_ids, cam_ids=cam_ids)
+        if nw == 0 and nc == 0:
             return
+
+        if is_full:
+            if seed is not None:
+                self.active_seed = int(seed)
+                self.gen.manual_seed(self.active_seed)
+            rng = self.gen
+            self.frame_idx = 0
+            if self.cam_base_seeds is not None and self.cam_frame_indices is not None:
+                all_c = torch.arange(self.num_cams, dtype=torch.int64, device=self.dev)
+                if seed is not None:
+                    self.cam_base_seeds.copy_(_derive_cam_seeds(self.active_seed, all_c))
+                else:
+                    self.cam_base_seeds.copy_(
+                        torch.randint(1, 0x7FFFFFFFFFFFFFFF, (self.num_cams,), dtype=torch.int64, generator=rng, device=self.dev)
+                    )
+                self.cam_frame_indices.zero_()
+        else:
+            if seed is not None:
+                rng = torch.Generator(device=self.dev)
+                rng.manual_seed(int(seed))
+            else:
+                rng = self.gen
+            if self.cam_base_seeds is not None and self.cam_frame_indices is not None:
+                assert c_tensor is not None
+                if seed is not None:
+                    self.cam_base_seeds[c_idx] = _derive_cam_seeds(int(seed), c_tensor)
+                else:
+                    self.cam_base_seeds[c_idx] = torch.randint(
+                        1, 0x7FFFFFFFFFFFFFFF, (nc,), dtype=torch.int64, generator=rng, device=self.dev
+                    )
+                self.cam_frame_indices[c_idx] = 0
+
         cfg = self.cfg
 
         # 1. Camera mounting extrinsics jitter
-        if cfg.has_cam_extrinsics_dr:
+        if nc > 0 and cfg.has_cam_extrinsics_dr:
             px, py, pz = cfg.extrinsics_pos_jitter_m
             rr, rp, ry = cfg.extrinsics_rpy_jitter_deg
             dp = torch.stack([
-                self._u((nc,), -abs(px), abs(px)),
-                self._u((nc,), -abs(py), abs(py)),
-                self._u((nc,), -abs(pz), abs(pz)),
+                self._u((nc,), -abs(px), abs(px), rng),
+                self._u((nc,), -abs(py), abs(py), rng),
+                self._u((nc,), -abs(pz), abs(pz), rng),
             ], dim=-1)
             drpy = torch.stack([
-                self._u((nc,), -abs(rr), abs(rr)),
-                self._u((nc,), -abs(rp), abs(rp)),
-                self._u((nc,), -abs(ry), abs(ry)),
+                self._u((nc,), -abs(rr), abs(rr), rng),
+                self._u((nc,), -abs(rp), abs(rp), rng),
+                self._u((nc,), -abs(ry), abs(ry), rng),
             ], dim=-1)
             self.ext_pos_delta_m[c_idx] = dp
             self.ext_quat_delta[c_idx] = _rpy_deg_to_quat_wxyz(drpy)
 
         # 2. Camera pinhole intrinsics jitter
-        if cfg.has_cam_intrinsics_dr:
+        if nc > 0 and cfg.has_cam_intrinsics_dr:
             df = abs(cfg.fov_jitter_deg)
-            fov = self._u((nc,), self.base_fov_deg - df, self.base_fov_deg + df).clamp(20.0, 145.0)
+            fov = self._u((nc,), self.base_fov_deg - df, self.base_fov_deg + df, rng).clamp(20.0, 145.0)
             focal = (0.5 * float(self.W)) / torch.tan(fov * (0.5 * math.pi / 180.0))
             jcx, jcy = cfg.principal_point_jitter_px
-            cx = 0.5 * float(self.W) + self._u((nc,), -abs(jcx), abs(jcx))
-            cy = 0.5 * float(self.H) + self._u((nc,), -abs(jcy), abs(jcy))
+            cx = 0.5 * float(self.W) + self._u((nc,), -abs(jcx), abs(jcx), rng)
+            cy = 0.5 * float(self.H) + self._u((nc,), -abs(jcy), abs(jcy), rng)
             self.fov_deg_eff[c_idx] = fov
             self.cam_intrinsics[c_idx] = torch.stack([focal, cx, cy], dim=-1)
 
         # 3. Per-world dynamic link albedo & roughness
-        if self.link_mat_dr is not None:
+        if nw > 0 and w_idx is not None and self.link_mat_dr is not None:
             t_lo, t_hi = cfg.link_tint_range
             c_lo, c_hi = cfg.full_color_rgb_range
             rj = abs(cfg.link_roughness_jitter)
 
-            tint_rgb = self._u((nw, self.num_links, 3), t_lo, t_hi)
-            r_delta = self._u((nw, self.num_links, 1), -rj, rj)
+            tint_rgb = self._u((nw, self.num_links, 3), t_lo, t_hi, rng)
+            r_delta = self._u((nw, self.num_links, 1), -rj, rj, rng)
             # Negative w packs multiplicative tint mode: kernel extracts delta = (-w - 1.0)
             tint_w = -(1.0 + r_delta).clamp_min(0.05)
             mat = torch.cat([tint_rgb, tint_w], dim=-1)
 
             if bool(self._override_mask.any()):
                 n_ovr = int(self._override_mask.sum().item())
-                ovr_rgb = self._u((nw, n_ovr, 3), c_lo, c_hi)
-                ovr_rgh = self._u((nw, n_ovr, 1), max(0.05, 0.40 - rj), min(0.95, 0.40 + rj))
+                ovr_rgb = self._u((nw, n_ovr, 3), c_lo, c_hi, rng)
+                ovr_rgh = self._u((nw, n_ovr, 1), max(0.05, 0.40 - rj), min(0.95, 0.40 + rj), rng)
                 mat[:, self._override_mask, :] = torch.cat([ovr_rgb, ovr_rgh], dim=-1)
             self.link_mat_dr[w_idx] = mat
 
         # 4. Per-world key-light direction & dynamic exposure
-        if self.world_light_dr is not None:
+        if nw > 0 and w_idx is not None and self.world_light_dr is not None:
             base_sun = torch.tensor([-0.48, -0.36, 0.80], dtype=torch.float32, device=self.dev)
             base_sun = base_sun / torch.linalg.norm(base_sun)
             ang_deg = abs(cfg.key_light_dir_jitter_deg)
             if ang_deg > 0.0:
-                rpy = self._u((nw, 3), -ang_deg, ang_deg)
+                rpy = self._u((nw, 3), -ang_deg, ang_deg, rng)
                 q_l = _rpy_deg_to_quat_wxyz(rpy)
                 qv = q_l[:, 1:]
                 qw = q_l[:, :1]
@@ -387,33 +458,33 @@ class VisualDRController:
             else:
                 sun_dir = base_sun.expand(nw, 3)
             elo, ehi = cfg.key_light_exposure_range
-            exp_m = self._u((nw, 1), elo, ehi)
+            exp_m = self._u((nw, 1), elo, ehi, rng)
             self.world_light_dr[w_idx] = torch.cat([sun_dir, exp_m], dim=-1)
 
         # 5. Per-world 3D procedural tabletop style & color palette
-        if self.world_table_dr is not None:
+        if nw > 0 and w_idx is not None and self.world_table_dr is not None:
             styles = torch.tensor(cfg.tabletop_styles or (0,), dtype=torch.float32, device=self.dev)
-            pick = torch.randint(0, len(styles), (nw, 1), generator=self.gen, device=self.dev)
+            pick = torch.randint(0, len(styles), (nw, 1), generator=rng, device=self.dev)
             style_col = styles[pick]
-            seeds_uv = self._u((nw, 2), -500.0, 500.0)
-            sc_mul = self._u((nw, 1), cfg.tabletop_scale_range[0], cfg.tabletop_scale_range[1])
-            tbl_rgb = self._u((nw, 3), cfg.tabletop_color_range[0], cfg.tabletop_color_range[1])
-            tbl_ctr = self._u((nw, 1), cfg.tabletop_contrast_range[0], cfg.tabletop_contrast_range[1])
+            seeds_uv = self._u((nw, 2), -500.0, 500.0, rng)
+            sc_mul = self._u((nw, 1), cfg.tabletop_scale_range[0], cfg.tabletop_scale_range[1], rng)
+            tbl_rgb = self._u((nw, 3), cfg.tabletop_color_range[0], cfg.tabletop_color_range[1], rng)
+            tbl_ctr = self._u((nw, 1), cfg.tabletop_contrast_range[0], cfg.tabletop_contrast_range[1], rng)
             self.world_table_dr[w_idx] = torch.cat([style_col, seeds_uv, sc_mul, tbl_rgb, tbl_ctr], dim=-1)
 
         # 6. Per-camera photometric curve parameters
-        if self.photo_params is not None:
-            exp_g = self._u((nc, 1), cfg.exposure_gain_range[0], cfg.exposure_gain_range[1])
+        if nc > 0 and self.photo_params is not None:
+            exp_g = self._u((nc, 1), cfg.exposure_gain_range[0], cfg.exposure_gain_range[1], rng)
             wb = abs(cfg.white_balance_jitter)
-            wb_rgb = self._u((nc, 3), max(0.2, 1.0 - wb), 1.0 + wb)
+            wb_rgb = self._u((nc, 3), max(0.2, 1.0 - wb), 1.0 + wb, rng)
             gains = exp_g * wb_rgb
-            bias = self._u((nc, 1), -abs(cfg.brightness_jitter), abs(cfg.brightness_jitter))
-            ctr = self._u((nc, 1), cfg.contrast_range[0], cfg.contrast_range[1])
-            gam = self._u((nc, 1), cfg.gamma_range[0], cfg.gamma_range[1])
-            sat = self._u((nc, 1), cfg.saturation_range[0], cfg.saturation_range[1])
-            hue_rad = self._u((nc, 1), -abs(cfg.hue_jitter_deg), abs(cfg.hue_jitter_deg)) * (math.pi / 180.0)
-            blur = self._u((nc, 1), cfg.blur_range[0], cfg.blur_range[1])
-            vig = self._u((nc, 1), cfg.vignette_range[0], cfg.vignette_range[1])
+            bias = self._u((nc, 1), -abs(cfg.brightness_jitter), abs(cfg.brightness_jitter), rng)
+            ctr = self._u((nc, 1), cfg.contrast_range[0], cfg.contrast_range[1], rng)
+            gam = self._u((nc, 1), cfg.gamma_range[0], cfg.gamma_range[1], rng)
+            sat = self._u((nc, 1), cfg.saturation_range[0], cfg.saturation_range[1], rng)
+            hue_rad = self._u((nc, 1), -abs(cfg.hue_jitter_deg), abs(cfg.hue_jitter_deg), rng) * (math.pi / 180.0)
+            blur = self._u((nc, 1), cfg.blur_range[0], cfg.blur_range[1], rng)
+            vig = self._u((nc, 1), cfg.vignette_range[0], cfg.vignette_range[1], rng)
             shot = torch.full((nc, 1), max(0.0, float(cfg.rgb_shot_noise_std)), dtype=torch.float32, device=self.dev)
             read = torch.full((nc, 1), max(0.0, float(cfg.rgb_read_noise_std)), dtype=torch.float32, device=self.dev)
             self.photo_params[c_idx] = torch.cat(
@@ -421,7 +492,7 @@ class VisualDRController:
             )
 
         # 7. Per-camera parameterized depth noise & dropout parameters
-        if self.depth_params is not None:
+        if nc > 0 and self.depth_params is not None:
             min_z = max(0.01, float(cfg.depth_min_m))
             max_z = min(float(cfg.depth_max_m), self.default_max_depth_m)
             max_base = max(0.0, float(cfg.depth_noise_base_m))
@@ -433,20 +504,20 @@ class VisualDRController:
 
             if cfg.depth_randomize_strength:
                 # Sample per-episode severity in [0, max] with 20% clean-depth episodes for zero clean/noisy gap
-                clean_ep = self._u((nc, 1), 0.0, 1.0) < 0.20
+                clean_ep = self._u((nc, 1), 0.0, 1.0, rng) < 0.20
                 d_min_col = torch.full((nc, 1), min_z, dtype=torch.float32, device=self.dev)
                 d_max_col = torch.full((nc, 1), max_z, dtype=torch.float32, device=self.dev)
-                b_col = torch.where(clean_ep, torch.zeros_like(d_min_col), self._u((nc, 1), 0.0, max_base))
-                q_col = torch.where(clean_ep, torch.zeros_like(d_min_col), self._u((nc, 1), 0.0, max_quad))
-                t_col = self._u((nc, 1), base_thr * 0.85, base_thr * 1.25)
-                ep_col = torch.where(clean_ep, torch.zeros_like(d_min_col), self._u((nc, 1), 0.0, max_eprob))
-                pp_raw = torch.where(clean_ep, torch.zeros_like(d_min_col), self._u((nc, 1), 0.0, max_pprob))
+                b_col = torch.where(clean_ep, torch.zeros_like(d_min_col), self._u((nc, 1), 0.0, max_base, rng))
+                q_col = torch.where(clean_ep, torch.zeros_like(d_min_col), self._u((nc, 1), 0.0, max_quad, rng))
+                t_col = self._u((nc, 1), base_thr * 0.85, base_thr * 1.25, rng)
+                ep_col = torch.where(clean_ep, torch.zeros_like(d_min_col), self._u((nc, 1), 0.0, max_eprob, rng))
+                pp_raw = torch.where(clean_ep, torch.zeros_like(d_min_col), self._u((nc, 1), 0.0, max_pprob, rng))
                 pz_col = torch.where(
                     pp_raw > 1e-5,
                     math.sqrt(2.0) * torch.erfinv((2.0 * pp_raw - 1.0).clamp(-0.99999, 0.99999)),
                     torch.full_like(pp_raw, -100.0),
                 )
-                qs_col = torch.where(clean_ep, torch.zeros_like(d_min_col), self._u((nc, 1), 0.0, max_qstep))
+                qs_col = torch.where(clean_ep, torch.zeros_like(d_min_col), self._u((nc, 1), 0.0, max_qstep, rng))
                 self.depth_params[c_idx] = torch.cat(
                     [d_min_col, d_max_col, b_col, q_col, t_col, ep_col, pz_col, qs_col], dim=-1
                 )

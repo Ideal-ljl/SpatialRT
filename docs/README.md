@@ -11,6 +11,7 @@ SpatialRT renders photorealistic RGB-D for embodied AI without a graphics pipeli
 ## User guide
 
 - [Simulator Adapters](adapters.md): Isaac Lab and RoboLab, MuJoCo, Unreal Engine 5.8.2, AirSim, OpenFlyV2, and any other physics engine
+- [Visual Domain Randomization (`VisualDRCfg`)](visual_dr.md): GPU-vectorized 3D camera/material/tabletop randomization + decoupled RGB-D sensor degradation for `pixel-e2e` training (`0%` overhead when off, `~10%` end-to-end training overhead when fully enabled)
 - [Scene Capsules](scene_capsules.md): the capsule format, and baking from meshes or from Unreal Engine
 - [SpatialWorld-Bench](spatialworld_bench.md): `WorldMutator` and the paired evaluation protocol
 

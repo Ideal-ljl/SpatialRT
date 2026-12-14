@@ -196,6 +196,8 @@ SPATIALRT_API int spatialrt_cuda_apply_sensor_dr_batch(
     void* out_obs_rgbd_f16,
     const float* photo_params,
     const float* depth_params,
+    const uint64_t* cam_base_seeds,
+    const uint32_t* cam_frame_indices,
     int N_cams,
     int W,
     int H,

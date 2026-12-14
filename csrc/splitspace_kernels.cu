@@ -1249,17 +1249,20 @@ __device__ __forceinline__ void eval_sensor_pixel_dr(
 
 template <bool UseHalo>
 __global__ void k_apply_sensor_dr(
-    const ushort4* __restrict__ clean_rgbd,  // [N_cams * H * W] packed 4 x FP16
-    ushort4* __restrict__ out_obs_rgbd,      // [N_cams * H * W] packed 4 x FP16
-    const float* __restrict__ photo_params,  // [N_cams, 12]
-    const float* __restrict__ depth_params,  // [N_cams, 8]
+    const ushort4* __restrict__ clean_rgbd,       // [N_cams * H * W] packed 4 x FP16
+    ushort4* __restrict__ out_obs_rgbd,           // [N_cams * H * W] packed 4 x FP16
+    const float* __restrict__ photo_params,       // [N_cams, 12]
+    const float* __restrict__ depth_params,       // [N_cams, 8]
+    const uint64_t* __restrict__ cam_base_seeds,  // [N_cams] optional per-camera episode noise seed
+    const uint32_t* __restrict__ cam_frame_idxs,  // [N_cams] optional per-camera episode frame counter
     int N_cams,
     int W,
     int H,
     int enable_photo,
     int enable_depth,
     int cam_offset,
-    uint64_t frame_seed
+    uint64_t fallback_rng_seed,
+    uint32_t fallback_frame_idx
 ) {
     __shared__ float s_r[UseHalo ? 18 : 1][UseHalo ? 18 : 1];
     __shared__ float s_g[UseHalo ? 18 : 1][UseHalo ? 18 : 1];
@@ -1270,6 +1273,9 @@ __global__ void k_apply_sensor_dr(
     int tile_idx = blockIdx.x;
     int cam_i = blockIdx.y;
     int global_cam_i = cam_offset + cam_i;
+    uint64_t base_s = (cam_base_seeds != nullptr) ? cam_base_seeds[cam_i] : fallback_rng_seed;
+    uint32_t f_idx = (cam_frame_idxs != nullptr) ? cam_frame_idxs[cam_i] : fallback_frame_idx;
+    uint64_t frame_seed = base_s ^ (uint64_t(f_idx) * 0x9e3779b97f4a7c15ULL + 0xbf58476d1ce4e5b9ULL);
     int tx = tile_idx % tiles_x;
     int ty = tile_idx / tiles_x;
 
@@ -1654,6 +1660,8 @@ SPATIALRT_API int spatialrt_cuda_apply_sensor_dr_batch(
     void* out_obs_rgbd_f16,
     const float* photo_params,
     const float* depth_params,
+    const uint64_t* cam_base_seeds,
+    const uint32_t* cam_frame_indices,
     int N_cams,
     int W,
     int H,
@@ -1671,7 +1679,6 @@ SPATIALRT_API int spatialrt_cuda_apply_sensor_dr_batch(
     int num_tiles = tiles_x * tiles_y;
     dim3 blk(SPATIALRT_TILE_SZ, SPATIALRT_TILE_SZ, 1);
     dim3 grd(num_tiles, N_cams, 1);
-    uint64_t frame_seed = rng_seed ^ (uint64_t(frame_idx) * 0x9e3779b97f4a7c15ULL + 0xbf58476d1ce4e5b9ULL);
 
     if (need_halo) {
         k_apply_sensor_dr<true><<<grd, blk, 0, stream>>>(
@@ -1679,7 +1686,9 @@ SPATIALRT_API int spatialrt_cuda_apply_sensor_dr_batch(
             reinterpret_cast<ushort4*>(out_obs_rgbd_f16),
             photo_params,
             depth_params,
-            N_cams, W, H, enable_photo, enable_depth, cam_offset, frame_seed
+            cam_base_seeds,
+            cam_frame_indices,
+            N_cams, W, H, enable_photo, enable_depth, cam_offset, rng_seed, frame_idx
         );
     } else {
         k_apply_sensor_dr<false><<<grd, blk, 0, stream>>>(
@@ -1687,7 +1696,9 @@ SPATIALRT_API int spatialrt_cuda_apply_sensor_dr_batch(
             reinterpret_cast<ushort4*>(out_obs_rgbd_f16),
             photo_params,
             depth_params,
-            N_cams, W, H, enable_photo, enable_depth, cam_offset, frame_seed
+            cam_base_seeds,
+            cam_frame_indices,
+            N_cams, W, H, enable_photo, enable_depth, cam_offset, rng_seed, frame_idx
         );
     }
     return int(cudaGetLastError());
