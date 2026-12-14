@@ -55,6 +55,7 @@ python examples/quickstart.py
 ## 3. Next steps
 
 - Plug SpatialRT into your simulator: [Simulator Adapters](adapters.md)
+- Enable GPU-vectorized Visual DR for `pixel-e2e` training: [Visual Domain Randomization](visual_dr.md)
 - Bake your own scene: [Scene Capsules](scene_capsules.md)
 - Test policies on changed worlds: [SpatialWorld-Bench](spatialworld_bench.md)
 - See how the operator works: [Architecture](architecture.md)

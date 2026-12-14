@@ -148,7 +148,11 @@ class MetalSplitSpaceSensor(SplitSpaceSensor):
         device: str | torch.device = "metal",
         dynamic_meshes: DynamicMeshRegistry | None = None,
         shared_scene_tensors: dict[str, Any] | None = None,
+        visual_dr: Any = None,
     ) -> None:
+        if visual_dr is not None:
+            raise NotImplementedError("VisualDRCfg is currently supported on the CUDA backend only.")
+        self.visual_dr = None
         self.cfg = cfg
         self.num_envs = int(num_envs)
         self.cams_per_world = max(1, int(cfg.cams_per_world))
@@ -317,7 +321,14 @@ class MetalGBufferSplitSpaceSensor(GBufferSplitSpaceSensor):
         exposure_scale: float = 0.96,
         cams_per_world: int = 1,
         device: str | torch.device = "metal",
+        *,
+        max_depth_m: float = 25.0,
+        visual_dr: Any = None,
     ) -> None:
+        if visual_dr is not None:
+            raise NotImplementedError("VisualDRCfg is currently supported on the CUDA backend only.")
+        self.visual_dr = None
+        self.max_depth_m = float(max_depth_m)
         self.dev = torch.device("cpu")
         self._native = _MetalNative()
         self._lock = threading.Lock()
