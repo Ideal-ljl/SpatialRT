@@ -18,8 +18,7 @@
 
 ## 🔥 Latest news
 
-- [2026/12] 🎨 **GPU-Vectorized Visual Domain Randomization (`VisualDRCfg`) for Pixel-E2E Training!** SpatialRT now natively supports end-to-end GPU-vectorized Visual DR across thousands of parallel worlds without re-baking Scene Capsules: **(1)** episode-constant 3D camera mounting extrinsics & pinhole intrinsics (`FOV`, `cx`, `cy`), **(2)** per-world dynamic link/object albedo, roughness, directional lighting & 4 zero-VRAM 3D procedural tabletop families, **(3)** single-pass photometric & stereo/structured-light RGB-D sensor degradation ($\sigma_z \propto z^2$ disparity noise, silhouette edge & speckle patch dropouts), and **(4)** **decoupled ground-truth (`clean_depth`) vs. degraded policy observation (`obs_rgbd`) buffers** with per-camera seed-isolated asynchronous `reset(env_ids)`.
-  - ⚡ **Modest ~10% End-to-End Training Overhead (`0%` When Disabled):** Disabled by default (`visual_dr=None`) with **0% throughput loss and 0 MiB extra VRAM**. Enabling full Visual DR introduces a slight performance drop, **adding only ~10% (`10.2%–10.6%`) to end-to-end closed-loop `pixel-e2e` training wall-clock time** while lifting unseen Sim-to-Real OOD visuomotor reaching accuracy from **`2.60%` to `88.28%`** across 15,360 evaluation episodes (in isolated pure-rendering benchmarks on A800: `~1%` drop for 3D geometric/material DR alone, `~9%–11%` with fast photometric DR, and `~17%–21%` with full `3×3`/`7×7` halo depth dropout — still sustaining **`161.7K FPS`** dynamic / **`510.9K FPS`** static on a single GPU). See **[Visual Domain Randomization Guide](docs/visual_dr.md)**.
+- [2026/12] 🎨 **Visual Domain Randomization (`VisualDRCfg`) for Pixel-E2E Training:** Native GPU-vectorized 3D camera extrinsics/intrinsics, dynamic object & tabletop materials, and photometric/RGB-D sensor noise with clean ground-truth buffer isolation. Disabled by default (`0%` overhead); enabling full Visual DR adds only **~10%** end-to-end training overhead — see [Visual DR Guide](docs/visual_dr.md).
 
 - [2026/12] 💬 **Official Community Channels Now Open (Discord & WeChat)!** Join our [**Discord server**](https://discord.gg/b6hfTtGtDU) or scan the [**WeChat Group QR code**](#community) below to connect directly with the SpatialRT authors and contributors on simulator adapters, Huawei Ascend / Apple Metal / GPU ports, and Embodied VLA / RL training!
 
@@ -44,7 +43,7 @@ Physics engines already step thousands of worlds on one GPU; the cameras are wha
 - 📈 **Scale.** Up to 65,535 concurrent worlds on one GPU (40,960 articulated 256×256 robot worlds on one A800; 1.01M FPS peak on one RTX 4090); 893K FPS on 48 A800 GPUs at 97.4% weak scaling.
 - 🔌 **Two-line drop-in.** Swap the RTX cameras of an Isaac Lab or RoboLab task for SplitSpace. FP16 RGB-D stays in GPU memory.
 - 🤖 **Many agents.** K agents per world see one another; N worlds render in one batch.
-- 🎨 **Pixel-E2E Visual DR.** Built-in 3D camera/material/tabletop randomization + decoupled photometric & stereo depth degradation (`clean_depth` preserved for privileged critics), with **0% overhead when off** and **only ~10% end-to-end `pixel-e2e` training overhead** when fully enabled.
+- 🎨 **Visual DR.** 3D camera, material and RGB-D sensor randomization with clean ground-truth buffers (`0%` cost when off, ~`10%` training overhead when on).
 - 🧭 **Spatial tools.** Exact-EDT 3D-ESDF clearance and swept-ray collision; `WorldMutator` adds obstacles, closes doors and moves furniture, then rolls back deterministically.
 
 ## 🧩 Supported simulators
