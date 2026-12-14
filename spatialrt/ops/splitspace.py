@@ -259,15 +259,19 @@ def _quat_rotate_wxyz(q: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
 
 
 class _CudaRgbTexture:
-    def __init__(self, lib: ctypes.CDLL, handle: int, rgba: torch.Tensor) -> None:
+    def __init__(self, lib: ctypes.CDLL, handle: int, rgba: torch.Tensor, dev: torch.device) -> None:
         self.lib = lib
         self.handle = handle
         self.rgba = rgba
+        self.dev = dev
 
     def close(self) -> None:
         if self.handle:
-            self.lib.spatialrt_cuda_destroy_rgb_texture(self.handle)
+            h = self.handle
             self.handle = 0
+            if torch.cuda.is_initialized():
+                with torch.cuda.device(self.dev):
+                    self.lib.spatialrt_cuda_destroy_rgb_texture(h)
 
     def __del__(self) -> None:
         try:
@@ -392,15 +396,23 @@ class SplitSpaceSensor:
             self.S = int(self.probes_rgb.shape[2])
             owner = shared_scene_tensors.get("rgb_texture_owner") if shared_scene_tensors is not None else None
             if owner is None:
-                rgba = torch.empty((*self.probes_rgb.shape[:-1], 4), dtype=torch.uint8, device=self.dev)
-                rgba[..., :3] = self.probes_rgb
-                rgba[..., 3] = 255
-                handle = ctypes.c_uint64()
-                error = self.lib.spatialrt_cuda_create_rgb_texture(
-                    rgba.data_ptr(), self.S, self.P * 6 * self.S, self.S * 4, ctypes.byref(handle)
-                )
-                if error == 0:
-                    owner = _CudaRgbTexture(self.lib, handle.value, rgba)
+                # 6xS horizontal face tiling + 32-byte row pitch alignment supports up to P=253 probes at S=256
+                # (or P=63 at S=1024) and arbitrary non-8-multiple face resolutions within CUDA Pitch2D limits.
+                tex_w = 6 * self.S
+                tex_h = self.P * self.S
+                pitch_px = ((tex_w + 7) // 8) * 8
+                if tex_w <= 65000 and tex_h <= 65000:
+                    rgba = torch.empty((tex_h, pitch_px, 4), dtype=torch.uint8, device=self.dev)
+                    rgba[:, :tex_w, :3] = self.probes_rgb.permute(0, 2, 1, 3, 4).reshape(tex_h, tex_w, 3)
+                    rgba[:, :tex_w, 3] = 255
+                    if pitch_px > tex_w:
+                        rgba[:, tex_w:, :] = 0
+                    handle = ctypes.c_uint64()
+                    error = self.lib.spatialrt_cuda_create_rgb_texture(
+                        rgba.data_ptr(), tex_w, tex_h, pitch_px * 4, ctypes.byref(handle)
+                    )
+                    if error == 0:
+                        owner = _CudaRgbTexture(self.lib, handle.value, rgba, self.dev)
             self._rgb_texture_owner = owner
             self._rgb_texture = owner.handle if owner is not None else 0
 

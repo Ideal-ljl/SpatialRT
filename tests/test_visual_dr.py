@@ -340,6 +340,45 @@ class TestSpatialRTVisualDRGPU(unittest.TestCase):
         self.assertFalse(torch.equal(sensor.visual_dr.cam_intrinsics[1], intr_before[1]))
         self.assertFalse(torch.equal(sensor.visual_dr.cam_intrinsics[5], intr_before[5]))
 
+    def test_rgb_texture_large_multiroom_unaligned_pitch_and_seam_safety(self) -> None:
+        """Verifies 6xS pitch-aligned RGBA8 texture creation for multi-room (P=48, S=256), unaligned S=101, and 0 seam bleed."""
+        # 1. Non-8-multiple S=101 + alternating 255/0 faces across P=4 to verify 32B pitch padding & zero face-seam bleed
+        p_s, s_unaligned = 4, 101
+        rgb_seam = np.zeros((p_s, 6, s_unaligned, s_unaligned, 3), dtype=np.uint8)
+        for f in range(6):
+            rgb_seam[:, f, :, :, :] = 255 if (f % 2 == 0) else 0
+        pos_cm = np.array([[i * 1000.0, 0.0, 0.0] for i in range(p_s)], dtype=np.float32)
+        rad_cm = np.full((p_s, 6, s_unaligned, s_unaligned), 300.0, dtype=np.float32)
+        cap_unaligned = Path(self._tmp.name) / "unaligned_s101.npz"
+        np.savez(cap_unaligned, probes_pos_cm=pos_cm, probes_rgb_u8=rgb_seam, probes_rad_cm=rad_cm)
+
+        s1 = SplitSpaceSensor(
+            SplitSpaceCameraCfg(capsule_path=cap_unaligned, width=128, height=128, fov_deg=110.0),
+            num_envs=p_s,
+            device=self.dev,
+        )
+        self.assertNotEqual(s1._rgb_texture, 0)
+        cam_deg = torch.tensor([[i * 1000.0, 0.0, 0.0, -45.0, 45.0, 0.0] for i in range(p_s)], device=self.dev)
+        out_tex = s1.render_raw_cuda(cam_deg, rgbd=True).clone()
+        s1._rgb_texture = 0
+        out_fb = s1.render_raw_cuda(cam_deg, rgbd=True).clone()
+        self.assertTrue(torch.equal(out_tex[..., 3], out_fb[..., 3]))
+        max_seam_err = float(((out_tex[..., :3].float() - out_fb[..., :3].float()).abs() * 255.0).max().item())
+        self.assertLessEqual(max_seam_err, 1.0)
+        del s1
+
+        # 2. Large multi-room capsule (P=48, S=256 -> 6*S=1536, P*S=12288 <= 65000) must create hardware texture
+        cap_large = Path(self._tmp.name) / "multiroom_p48_s256.npz"
+        np.savez(
+            cap_large,
+            probes_pos_cm=np.zeros((48, 3), dtype=np.float32),
+            probes_rgb_u8=np.full((48, 6, 256, 256, 3), 160, dtype=np.uint8),
+            probes_rad_cm=np.full((48, 6, 256, 256), 400.0, dtype=np.float32),
+        )
+        s2 = SplitSpaceSensor(SplitSpaceCameraCfg(capsule_path=cap_large, width=64, height=64), num_envs=2, device=self.dev)
+        self.assertNotEqual(s2._rgb_texture, 0)
+        del s2
+
 
 if __name__ == "__main__":
     unittest.main()

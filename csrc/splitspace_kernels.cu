@@ -755,9 +755,8 @@ __device__ __forceinline__ void sample_probe_rgbd_bilin(
         out_depth = (1.0f - wx) * (1.0f - wy) * d00 + wx * (1.0f - wy) * d10 + (1.0f - wx) * wy * d01 + wx * wy * d11;
     }
     if (rgb_texture != 0) {
-        float u = (fx + 0.5f) / float(S);
-        float row = float((p_idx * 6 + face) * S) + fy;
-        float v = (row + 0.5f) / float(texture_rows);
+        float u = fminf(float(face * S) + fx, float(face * S + S - 1)) + 0.5f;
+        float v = fminf(float(p_idx * S) + fy, float(p_idx * S + S - 1)) + 0.5f;
         float4 c = tex2D<float4>(rgb_texture, u, v);
         out_rgb = make_float3(c.x, c.y, c.z);
     } else {
@@ -1139,7 +1138,7 @@ SPATIALRT_API int spatialrt_cuda_create_rgb_texture(
     description.addressMode[1] = cudaAddressModeClamp;
     description.filterMode = cudaFilterModeLinear;
     description.readMode = cudaReadModeNormalizedFloat;
-    description.normalizedCoords = 1;
+    description.normalizedCoords = 0;
 
     cudaTextureObject_t texture = 0;
     cudaError_t error = cudaCreateTextureObject(&texture, &resource, &description, nullptr);
@@ -1152,7 +1151,12 @@ SPATIALRT_API int spatialrt_cuda_create_rgb_texture(
 }
 
 SPATIALRT_API int spatialrt_cuda_destroy_rgb_texture(unsigned long long texture) {
-    return int(cudaDestroyTextureObject(cudaTextureObject_t(texture)));
+    if (texture == 0) return 0;
+    cudaError_t error = cudaDestroyTextureObject(cudaTextureObject_t(texture));
+    if (error != cudaSuccess) {
+        (void)cudaGetLastError();
+    }
+    return int(error);
 }
 
 // ============================================================================
