@@ -85,6 +85,16 @@ SPATIALRT_API int spatialrt_cuda_render_gbuffer_batch(
 // Evaluates 5-step fixed-point spherical depth-field ray intersection across top-3 visible scene
 // capsule probes, fused in on-chip shared memory with 1/z perspective-exact dynamic triangle Z-buffering
 // and N_worlds x K (cams_per_world) multi-agent 3D mutual occlusion.
+SPATIALRT_API int spatialrt_cuda_create_rgb_texture(
+    const void* rgba,
+    int width,
+    int rows,
+    int pitch_bytes,
+    unsigned long long* out_texture
+);
+
+SPATIALRT_API int spatialrt_cuda_destroy_rgb_texture(unsigned long long texture);
+
 SPATIALRT_API int spatialrt_cuda_render_lightfield_batch(
     const float* v_pos,
     const float* v_nrm,
@@ -94,6 +104,7 @@ SPATIALRT_API int spatialrt_cuda_render_lightfield_batch(
     const float* probes_pos_cm,
     const uint8_t* probes_rgb,
     const float* probes_rad_cm,
+    unsigned long long rgb_texture,
     const float* poses,
     const float* cam_deg,
     SpatialRTCam* cam_scratch,
@@ -161,6 +172,7 @@ SPATIALRT_API int spatialrt_cuda_render_lightfield_dr_batch(
     const float* probes_pos_cm,
     const uint8_t* probes_rgb,
     const float* probes_rad_cm,
+    unsigned long long rgb_texture,
     const float* poses,
     const float* cam_deg,
     const float* cam_intrinsics_dr,
