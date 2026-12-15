@@ -87,6 +87,16 @@ SPATIALRT_API int spatialrt_cuda_render_gbuffer_batch(
 // Evaluates 5-step fixed-point spherical depth-field ray intersection across top-3 visible scene
 // capsule probes, fused in on-chip shared memory with 1/z perspective-exact dynamic triangle Z-buffering
 // and N_worlds x K (cams_per_world) multi-agent 3D mutual occlusion.
+SPATIALRT_API int spatialrt_cuda_create_rgb_texture(
+    const void* rgba,
+    int width,
+    int rows,
+    int pitch_bytes,
+    unsigned long long* out_texture
+);
+
+SPATIALRT_API int spatialrt_cuda_destroy_rgb_texture(unsigned long long texture);
+
 SPATIALRT_API int spatialrt_cuda_render_lightfield_batch(
     const float* v_pos,
     const float* v_nrm,
@@ -96,6 +106,7 @@ SPATIALRT_API int spatialrt_cuda_render_lightfield_batch(
     const float* probes_pos_cm,
     const uint8_t* probes_rgb,
     const float* probes_rad_cm,
+    unsigned long long rgb_texture,
     const float* poses,
     const float* cam_deg,
     SpatialRTCam* cam_scratch,
@@ -163,6 +174,7 @@ SPATIALRT_API int spatialrt_cuda_render_lightfield_dr_batch(
     const float* probes_pos_cm,
     const uint8_t* probes_rgb,
     const float* probes_rad_cm,
+    unsigned long long rgb_texture,
     const float* poses,
     const float* cam_deg,
     const float* cam_intrinsics_dr,
@@ -209,5 +221,162 @@ SPATIALRT_API int spatialrt_cuda_apply_sensor_dr_batch(
     int cam_offset,
     uint64_t rng_seed,
     uint32_t frame_idx,
+    void* stream_ptr
+);
+
+// ============================================================================
+// CUDA v4 Strictly General High-Throughput Operators (Mode A & Mode B)
+// ============================================================================
+
+// Packs [P, 6, S, S, 3] uint8 RGB into one hardware RGBA8 2D-layered cudaArray (6*P layers,
+// 4 bytes/texel, zero cross-face bleed) and binds a bilinear texture object, plus packs
+// [P, 6, S, S] float32 radial cm into compact FP16 meters (2 bytes/texel) for L1D/L2-resident
+// 4-corner edge-preserving depth tracing with zero TMU pressure in the 5-step loop.
+SPATIALRT_API int spatialrt_cuda_create_probe_tex_array(
+    const uint8_t* probes_rgb_u8,
+    const float* probes_rad_cm,
+    void* out_probes_rad_f16,
+    int P,
+    int S,
+    unsigned long long* out_array,
+    unsigned long long* out_tex_rgb,
+    void* stream_ptr
+);
+
+SPATIALRT_API int spatialrt_cuda_destroy_probe_tex_array(
+    unsigned long long array_handle,
+    unsigned long long tex_rgb
+);
+
+// Packs Mode A [B_bg, H, W, 3] uint8 RGB + [B_bg, H, W] float32 planar depth cm into
+// coalesced [B_bg, H, W, 4] FP16 RGB-D (meters, 64-bit aligned) once at sensor init.
+SPATIALRT_API int spatialrt_cuda_pack_gbuffer_bg(
+    const uint8_t* bg_rgb_u8,
+    const float* bg_depth_cm,
+    void* out_bg_rgbd_f16,
+    int B_bg,
+    int W,
+    int H,
+    void* stream_ptr
+);
+
+// Fused single-kernel Isaac/MuJoCo camera state prep: converts right-handed meter poses +
+// quaternions (+ optional env_origins, mount offset, extrinsics DR, intrinsics DR) directly
+// into gimbal-lock-free SpatialRTCam structs in one CUDA launch.
+SPATIALRT_API int spatialrt_cuda_prepare_isaac_cameras(
+    const float* base_pos_w,
+    const float* base_quat_wxyz,
+    const float* env_origins,
+    const float* ext_pos_delta_m,
+    const float* ext_quat_delta,
+    const float* cam_intrinsics_dr,
+    SpatialRTCam* out_cams,
+    float* out_pos_w,
+    float* out_quat_w_ros,
+    int N_cams,
+    int W,
+    int H,
+    float fov_deg,
+    int cams_per_world,
+    int is_opengl,
+    float off_px, float off_py, float off_pz,
+    float off_qw, float off_qx, float off_qy, float off_qz,
+    int base_pos_stride0,
+    int base_quat_stride0,
+    int env_orig_stride0,
+    void* stream_ptr
+);
+
+// Fused single-kernel right-handed [N_worlds, L_in, F>=7] -> left-handed cm [N_worlds, L, 7]
+// dynamic link pose converter with arbitrary row/link strides (zero-copy for Isaac Lab 13-float body states).
+SPATIALRT_API int spatialrt_cuda_convert_rh_links(
+    const float* link_states_w,
+    const float* env_origins,
+    float* out_lh_poses,
+    int N_worlds,
+    int L,
+    int in_stride_w,
+    int in_stride_l,
+    int orig_stride_w,
+    void* stream_ptr
+);
+
+// Mode B v4: Strictly general 6-DoF Spherical Light-Field + Dynamic Mesh SplitSpace Operator.
+SPATIALRT_API int spatialrt_cuda_render_lightfield_v4_batch(
+    const float* v_pos,
+    const float* v_nrm,
+    const float* v_col,
+    const int* v_link,
+    const int* tris,
+    const float* probes_pos_cm,
+    const uint8_t* probes_rgb,
+    const float* probes_rad_cm,
+    const void* probes_rad_f16,
+    unsigned long long probe_rgb_tex_layered,
+    unsigned long long legacy_rgb_texture,
+    const float* poses,
+    const float* cam_deg,
+    const float* cam_intrinsics_dr,
+    const float* link_mat_dr,
+    const float* world_light_dr,
+    const float* world_table_dr,
+    SpatialRTCam* cam_scratch,
+    SpatialRTProjVert* pv_scratch,
+    int* tile_counts_scratch,
+    void* tile_lists_scratch,
+    void* out_frames,
+    int P,
+    int S,
+    int N_cams,
+    int V,
+    int T,
+    int L,
+    int W,
+    int H,
+    int max_tile_tris,
+    int tile_list_is_u16,
+    int has_tabletop,
+    int cams_prebuilt,
+    float fov_deg,
+    float exp_scale,
+    float max_depth_m,
+    int shadow_mode,
+    int mode,
+    int cams_per_world,
+    void* stream_ptr
+);
+
+// Mode A v4: Strictly general Live G-Buffer SplitSpace Compositor.
+SPATIALRT_API int spatialrt_cuda_render_gbuffer_v4_batch(
+    const float* v_pos,
+    const float* v_nrm,
+    const float* v_col,
+    const int* v_link,
+    const int* tris,
+    const void* bg_rgbd_f16,
+    const float* poses,
+    const float* cam_deg,
+    const int* bg_indices,
+    const float* link_mat_dr,
+    const float* world_light_dr,
+    const float* world_table_dr,
+    SpatialRTCam* cam_scratch,
+    SpatialRTProjVert* pv_scratch,
+    int* tile_counts_scratch,
+    void* tile_lists_scratch,
+    void* out_frames,
+    int N_cams,
+    int V,
+    int T,
+    int L,
+    int W,
+    int H,
+    int max_tile_tris,
+    int tile_list_is_u16,
+    int has_tabletop,
+    float fov_deg,
+    float exp_scale,
+    int mode,
+    int cams_per_world,
     void* stream_ptr
 );

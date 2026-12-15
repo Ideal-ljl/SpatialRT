@@ -1,3 +1,8 @@
+<!--
+Copyright 2026 The SpatialRT Team. All Rights Reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+
 # Vertex color correction and material-test input correction
 
 **Follow-up:** sample-specific conversions below have been superseded by the

@@ -1,3 +1,8 @@
+<!--
+Copyright 2026 The SpatialRT Team. All Rights Reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+
 # Simulator Adaptation Guide
 
 SpatialRT decouples **contact dynamics** (computed by your preferred physics solver: `GPU-PhysX 5`, `Newton / Warp`, `MuJoCo / MJX`, `Chaos`, or `AirSim 6-DoF`) from **photorealistic visual & geometric synthesis** (`SplitSpace` pure-CUDA 4-kernel operator). Any simulator that exposes rigid-body or articulated link poses $\mathbf{T}_t \in \mathbb{R}^{N \times L \times 7}$ can be upgraded to million-FPS photorealistic RGB-D in **2 to 5 lines of Python**.

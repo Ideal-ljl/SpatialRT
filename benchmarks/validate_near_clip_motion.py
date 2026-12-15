@@ -1,3 +1,5 @@
+# Copyright 2026 The SpatialRT Team. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
 """Move a triangle through the eye/near planes and compare every frame to ray hits."""
 
 from __future__ import annotations

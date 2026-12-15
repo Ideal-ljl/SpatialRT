@@ -1,3 +1,8 @@
+<!--
+Copyright 2026 The SpatialRT Team. All Rights Reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+
 # 抛砖引玉：当没有一颗图形单元的华为昇腾 910B 跑出 205 万 FPS 与 1080p 超高清——为什么昇腾 + SpatialRT 做具身大模型 RL 极有可能反超英伟达？
 
 > **SpatialRT 技术博客 · 2026 年 12 月**  

@@ -1,3 +1,8 @@
+<!--
+Copyright 2026 The SpatialRT Team. All Rights Reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+
 # Color input contract
 
 Public mesh/material inputs now default to **normalized sRGB**. A color's meaning
@@ -93,11 +98,14 @@ python -m benchmarks.validate_color_contract --backend metal --out outputs/color
 ```
 
 The validator saves metrics and a color matrix, and exits nonzero on failure.
-`.github/workflows/color-contract.yml` runs CPU contract tests with MuJoCo on
+`.github/workflows/color-contract.yml` runs the CPU test suite, including color contracts, scratch capacity and license headers, with MuJoCo on
 Python 3.10/3.12 for pushes and PRs. Native tests require the relevant GPU.
-The workflow is configured locally; hosted GitHub Actions has not yet run it.
+Native GPU tests skip in this CPU workflow. Hosted CI status is reported on the PR.
 
-Validated on 2026-12-15, H100/CUDA and M4 Pro/Metal:
+The original pre-v4 validation on 2026-12-15 used H100/CUDA and M4 Pro/Metal.
+See [the upstream merge validation](upstream_merge_validation.md) for the current CUDA v4 integration.
+
+Original results:
 
 | Check | CUDA | Metal |
 | --- | ---: | ---: |

@@ -1,3 +1,5 @@
+# Copyright 2026 The SpatialRT Team. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
 """Normalized sRGB/linear RGB conversion at material input and display boundaries.
 
 Transfer functions: https://www.w3.org/TR/css-color-4/#color-conversion-code

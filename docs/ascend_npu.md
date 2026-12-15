@@ -1,3 +1,8 @@
+<!--
+Copyright 2026 The SpatialRT Team. All Rights Reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+
 # Huawei Ascend NPU Backend (`ascend_npu/`)
 
 SpatialRT's first non-NVIDIA backend runs SplitSpace natively on **Huawei Ascend 910B (`910B1/B2/B3/B4`) and 910C** NPUs using pure **Ascend C** (`CANN 8.x`) targeting the **48 DaVinci AI Vector (`AIV`, `dav-c220-vec`) cores**.

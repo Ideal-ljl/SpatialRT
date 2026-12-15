@@ -1,3 +1,8 @@
+<!--
+Copyright 2026 The SpatialRT Team. All Rights Reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+
 # Contributing to SpatialRT
 
 Thank you for your interest in SpatialRT. New simulator adapters, scene bakers, benchmarks, docs and bug fixes are all welcome. Ports of the SplitSpace operator to additional GPUs and AI accelerators (AMD ROCm, Intel SYCL, Apple Metal, Cambricon MLU, Hygon DCU, Moore Threads, MetaX) — as well as community verification PRs for our standalone **Huawei Ascend 910B / 910C NPU backend ([`ascend_npu/`](../ascend_npu/README.md))** — are especially welcome!

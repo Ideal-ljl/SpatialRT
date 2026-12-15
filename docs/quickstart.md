@@ -1,3 +1,8 @@
+<!--
+Copyright 2026 The SpatialRT Team. All Rights Reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+
 # Quickstart
 
 This guide renders your first batch of RGB-D frames with SpatialRT. The CUDA examples need an NVIDIA GPU (`sm_80` or newer), PyTorch with CUDA, and the CUDA toolkit (`nvcc`). On macOS, the smoke test also supports native Metal with PyTorch and Xcode Command Line Tools. Neither backend needs a display server.

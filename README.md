@@ -1,3 +1,8 @@
+<!--
+Copyright 2026 The SpatialRT Team. All Rights Reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logos/spatialrt-logo-dark.svg">
@@ -18,17 +23,12 @@
 
 ## 🔥 Latest news
 
+- [2026/12] 🚀 **CUDA v4 Architecture — Up to 2.6× Faster & 7× Lower Scratch VRAM (131K Dynamic Worlds on 1× RTX 4090):** Rebuilt the general 6-DoF Mode-B, Mode-A, and Visual DR pipeline with split FP16 depth + `RGBA8` layered textures, L2-aware chunking, fused GPU Isaac state prep (zero nadir gimbal lock), flat 1D grids (`>65,535` worlds), and shared-memory DR caching. On a single RTX 4090: **2.79M FPS** (`80×80` 6-DoF, `2.63×`), **930K FPS** (`128×128` moving 6-DoF + 12-link robot, `1.70×`–`1.88×`, **`7×` less scratch VRAM**, scaling to **131,072 dynamic worlds in 16.8 GB**), **2.89M FPS** Mode-A (`1.41×`), and **+43%** faster full Visual DR — see [Architecture](docs/architecture.md).
+- [2026/12] ⚡ **Community PR #5 Merged — Up to +39% Faster CUDA LightField Rendering:** Special thanks to [**@TATP-233**](https://github.com/TATP-233) ([PR #5](https://github.com/xkqin/SpatialRT/pull/5)) for accelerating Mode-B spherical light-field rendering by **+26%–39%** (pushing single-A800 static throughput to **889K FPS**) via adaptive tile-grouped probe reuse and `RGBA8` hardware texture sampling! **Community PRs across kernels, simulator adapters, and new chip backends are warmly welcome!**
 - [2026/12] 🎨 **Visual Domain Randomization (`VisualDRCfg`) for Pixel-E2E Training:** Native GPU-vectorized 3D camera extrinsics/intrinsics, dynamic object & tabletop materials, and photometric/RGB-D sensor noise with clean ground-truth buffer isolation. Disabled by default (`0%` overhead); enabling full Visual DR adds only **~10%** end-to-end training overhead — see [Visual DR Guide](docs/visual_dr.md).
-
-- [2026/12] 💬 **Official Community Channels Now Open (Discord & WeChat)!** Join our [**Discord server**](https://discord.gg/b6hfTtGtDU) or scan the [**WeChat Group QR code**](#community) below to connect directly with the SpatialRT authors and contributors on simulator adapters, Huawei Ascend / Apple Metal / GPU ports, and Embodied VLA / RL training!
-
 - [2026/12] 🚨🔥 **BREAKING — SpatialRT Now Runs Natively on Huawei Ascend NPUs (`910B2 / 910C`)!** We shipped a standalone pure-AscendC (`dav-c220-vec`) backend in [`ascend_npu/`](ascend_npu/) (**zero RT cores, zero rasterizers, zero hardware TMUs, zero Vulkan/OpenGL**): **2,050,669 FPS** Mode-A real-UE5 static (`80×80 @ 65,535` worlds, **87.55 dB PSNR** / **0.0002 mm** depth MAE vs NVIDIA A800), **21,531 FPS** Mode-B 360° LightField + 12-Link PBR Robot + Shadow (**62.96 dB PSNR**), plus **1920×1080 (2×2-SSAA)** and **1280×720 (`S=1024` 24MP/probe 360° Free-Viewpoint)** Ultra-HD rendering!
   - 💡 **Open Architectural Claim (*Call for Community PRs / MRs!*):** On Huawei Ascend 910B2 (64 GB HBM2e @ 1.6 TB/s), the **48 AIV (Vector) cores** rendering `10.7K–40.4K+` dynamic RGB-D FPS (`10×` more than a 7B VLA digests per second) are **physically decoupled on silicon from the 24 AIC (Cube) cores** executing 7B BF16 matrix multiplies (`~320+ TFLOPS`) — imposing **near-zero compute preemption** on policy training, whereas NVIDIA GPUs (e.g. 24 GB RTX 4090) share and contend for the **exact same SMs** between rendering and Tensor Core training. **We hypothesize that Huawei Ascend + SpatialRT can match or even outperform NVIDIA GPUs per card in coupled end-to-end Embodied VLA / World-Model Online RL!** Read our **[Engineering Blog & Software-TMU Deep Dive](https://www.spatialrt.com/blog/ascend-npu/)** ([中文版](docs/blog_ascend_npu_zh.md)), run [`bench_aiv_aic_concurrent_verify.py`](ascend_npu/benchmarks/bench_aiv_aic_concurrent_verify.py), and **submit a PR/MR to verify!**
-- [2026/12] 🤗 **Paper page on Hugging Face:** [huggingface.co/papers/2612.14607](https://huggingface.co/papers/2612.14607).
-- [2026/12] 📄 **Paper on arXiv:** [*SpatialRT: Over 200x Acceleration for Photorealistic Embodied Simulation*](https://arxiv.org/abs/2612.14607).
-- [2026/12] 🌐 **Project website:** [https://www.spatialrt.com/](https://www.spatialrt.com/), with the docs and a technical blog.
-- [2026/12] 🎉 **SpatialRT is open source, first release v0.1.0:** the pure-CUDA SplitSpace operator, Scene Capsule bakers, 3D-ESDF tools and adapters for Isaac Lab, RoboLab, MuJoCo, AirSim, OpenFlyV2 and Unreal Engine 5.8.2.
-- [2026/12] ⚡ Static scenes now render up to 65,535 environments in a single kernel launch, without slicing the batch.
+- [2026/12] 🎉 **SpatialRT v0.1.0 & Technical Report ([arXiv:2612.14607](https://arxiv.org/abs/2612.14607)) Released:** Pure-CUDA SplitSpace operator, Scene Capsule bakers, 3D-ESDF tools, and drop-in adapters for Isaac Lab, RoboLab, MuJoCo, AirSim, OpenFlyV2, and Unreal Engine 5.8.2.
 
 ## 💡 Overview
 
@@ -40,7 +40,7 @@ Physics engines already step thousands of worlds on one GPU; the cameras are wha
 
 - ⚙️ **No graphics pipeline (NVIDIA CUDA + Huawei Ascend NPU).** Pure CUDA C++ (`csrc/`) on NVIDIA datacenter (`A100/A800/H100/H800`) and RTX GPUs, **plus** a standalone pure-AscendC (`dav-c220-vec`) backend ([`ascend_npu/`](ascend_npu/)) on **Huawei Ascend 910B / 910C** with a hand-crafted 256-lane SIMD software TMU.
 - 🌍 **One scene, every world.** A read-only Scene Capsule, baked in 2 to 6 seconds, is shared by all environments on the GPU.
-- 📈 **Scale.** Up to 65,535 concurrent worlds on one GPU (40,960 articulated 256×256 robot worlds on one A800; 1.01M FPS peak on one RTX 4090); 893K FPS on 48 A800 GPUs at 97.4% weak scaling.
+- 📈 **Scale.** Up to 131,072 dynamic 6-DoF robot worlds on one 24 GB RTX 4090 (930K FPS dynamic 128×128, 2.79M FPS 6-DoF 80×80, 2.89M FPS Mode-A); 40,960 articulated 256×256 robot worlds on one A800; 893K FPS on 48 A800 GPUs at 97.4% weak scaling.
 - 🔌 **Two-line drop-in.** Swap the RTX cameras of an Isaac Lab or RoboLab task for SplitSpace. FP16 RGB-D stays in GPU memory.
 - 🤖 **Many agents.** K agents per world see one another; N worlds render in one batch.
 - 🎨 **Visual DR.** 3D camera, material and RGB-D sensor randomization with clean ground-truth buffers (`0%` cost when off, ~`10%` training overhead when on).

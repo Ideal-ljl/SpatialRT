@@ -1,3 +1,5 @@
+# Copyright 2026 The SpatialRT Team. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
 # Head-to-Head Cross-Backend Numerical Parity Check: NVIDIA CUDA vs Apple Metal
 from __future__ import annotations
 

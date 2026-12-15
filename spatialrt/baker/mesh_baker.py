@@ -189,11 +189,11 @@ def _raycast_mesh_gpu(
 
             tvec = o_b - v0
             u = (tvec * pvec).sum(dim=-1) * inv_det
-            valid = valid & (u >= 0.0) & (u <= 1.0)
+            valid = valid & (u >= -1e-5) & (u <= 1.0 + 1e-5)
 
             qvec = torch.linalg.cross(tvec, e1, dim=-1)
             v = (d_b * qvec).sum(dim=-1) * inv_det
-            valid = valid & (v >= 0.0) & ((u + v) <= 1.0)
+            valid = valid & (v >= -1e-5) & ((u + v) <= 1.0 + 1e-5)
 
             t = (e2 * qvec).sum(dim=-1) * inv_det
             valid = valid & (t > 0.04) & (t < sky_dist_m)
@@ -247,10 +247,10 @@ def _raycast_mesh_gpu(
                     inv_d = torch.where(val, 1.0 / torch.where(val, det, torch.ones_like(det)), torch.zeros_like(det))
                     tvec = o_b - tri_v0[None, f0:f1, :]
                     u = (tvec * pvec).sum(dim=-1) * inv_d
-                    val = val & (u >= 0.0) & (u <= 1.0)
+                    val = val & (u >= -1e-5) & (u <= 1.0 + 1e-5)
                     qvec = torch.linalg.cross(tvec, tri_e1[None, f0:f1, :], dim=-1)
                     v = (d_b * qvec).sum(dim=-1) * inv_d
-                    val = val & (v >= 0.0) & ((u + v) <= 1.0)
+                    val = val & (v >= -1e-5) & ((u + v) <= 1.0 + 1e-5)
                     t_s = (tri_e2[None, f0:f1, :] * qvec).sum(dim=-1) * inv_d
                     val = val & (t_s > 0.02) & (t_s < 25.0)
                     occ = occ | val.any(dim=-1)

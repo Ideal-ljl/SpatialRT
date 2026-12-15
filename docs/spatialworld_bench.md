@@ -1,3 +1,8 @@
+<!--
+Copyright 2026 The SpatialRT Team. All Rights Reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+
 # SpatialWorld, WorldMutator & SpatialWorld-Bench
 
 Alongside the pure-CUDA `SplitSpace` runtime engine, SpatialRT introduces a standardized protocol for **intervenable embodied evaluation**: testing whether embodied policies genuinely perceive and adapt to physical 3D world changes rather than memorizing static trajectories.

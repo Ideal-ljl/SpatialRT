@@ -1,3 +1,5 @@
+# Copyright 2026 The SpatialRT Team. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
 """Check vertex colors against float64 ray/triangle barycentrics in object space."""
 
 from __future__ import annotations

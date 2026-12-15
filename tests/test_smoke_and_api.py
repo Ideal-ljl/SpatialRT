@@ -71,6 +71,29 @@ class TestSpatialRTCoreCPU(unittest.TestCase):
         self.assertIn("MAX_TILE_TRIS = 4096", py_text)
         self.assertIn("CUDA_MAX_GRID_Y = 65535", py_text)
 
+    def test_apache_notice_and_copyright_headers(self) -> None:
+        repo_root = Path(spatialrt.__file__).resolve().parents[1]
+        license_file = repo_root / "LICENSE"
+        notice_file = repo_root / "NOTICE"
+        self.assertTrue(license_file.exists(), "Apache-2.0 LICENSE file must exist at repository root")
+        self.assertTrue(notice_file.exists(), "Apache-2.0 NOTICE file must exist at repository root")
+        notice_text = notice_file.read_text(encoding="utf-8")
+        self.assertIn("Copyright 2026 The SpatialRT Team", notice_text)
+        self.assertIn("arXiv:2612.14607", notice_text)
+
+        code_suffixes = {".py", ".cu", ".cuh", ".h", ".hpp", ".c", ".cpp", ".cc", ".mm", ".metal", ".inl", ".sh"}
+        missing: list[str] = []
+        for root_dir in ("spatialrt", "csrc", "ascend_npu", "benchmarks", "examples", "tests"):
+            base = repo_root / root_dir
+            if not base.exists():
+                continue
+            for p in base.rglob("*"):
+                if p.is_file() and p.suffix.lower() in code_suffixes:
+                    head = "\n".join(p.read_text(encoding="utf-8", errors="replace").splitlines()[:12])
+                    if "Copyright 2026 The SpatialRT Team" not in head:
+                        missing.append(str(p.relative_to(repo_root)))
+        self.assertEqual(missing, [], f"Source files missing SpatialRT Apache-2.0 copyright header: {missing}")
+
 
 if __name__ == "__main__":
     unittest.main()

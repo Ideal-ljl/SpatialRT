@@ -87,6 +87,7 @@ struct SharedTri {
     float x2, y2, z2, r2, g2, b2;
     float inv_area;
     float mat;
+    int entry;
 };
 
 static inline float3 quat_rotate(float4 q, float3 v) {
@@ -325,6 +326,15 @@ static inline float3 eval_natural_oak_wood_srgb(float wx_cm, float wy_cm, float 
     return saturate(mix(c_dark, c_lite, grain_t) * plank_tint * shade_mul);
 }
 
+// Match CUDA's stable primitive ordering for depth ties within FP32 roundoff.
+static inline bool prefer_dynamic_depth(float value, float best, int entry, int best_entry, float background) {
+    if (value >= background) return false;
+    const float delta = best - value;
+    if (best_entry < 0) return delta > 0.0f;
+    const float tolerance = 1.9073486328125e-6f * max(fabs(value), fabs(best));
+    return delta > tolerance || (fabs(delta) <= tolerance && entry < best_entry);
+}
+
 static inline void composite_dynamic_tiles(
     const device int* tris,
     const device SpatialRTProjVert* pv_all,
@@ -345,6 +355,8 @@ static inline void composite_dynamic_tiles(
     thread float& best_b,
     thread float& best_z,
     thread float& best_mat) {
+    int best_entry = -1;
+    const float background_z = best_z;
     const int num_tiles = tiles_x * tiles_y;
     const ulong flat_tile = (ulong)cam_i * num_tiles + tile_idx;
     const int count = min(tile_counts[flat_tile], MAX_TILE_TRIS);
@@ -375,6 +387,7 @@ static inline void composite_dynamic_tiles(
             st.x2 = c.sx; st.y2 = c.sy; st.z2 = c.inv_z; st.r2 = c.r; st.g2 = c.g; st.b2 = c.b;
             st.inv_area = (area > 1e-6f) ? (1.0f / area) : 0.0f;
             st.mat = (a.pad < -1.5f && b.pad < -1.5f && c.pad < -1.5f) ? -2.0f : 0.0f;
+            st.entry = entry;
             s_tris[lin_tid] = st;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -391,8 +404,9 @@ static inline void composite_dynamic_tiles(
                     const float iz = w0 * t.z0 + w1 * t.z1 + w2 * t.z2;
                     if (iz > 1e-6f) {
                         const float z_cm = 1.0f / iz;
-                        if (z_cm < best_z) {
+                        if (prefer_dynamic_depth(z_cm, best_z, t.entry, best_entry, background_z)) {
                             best_z = z_cm;
+                            best_entry = t.entry;
                             // Vertex attributes vary on the surface, not affinely on screen.
                             // Use the same reciprocal-depth correction as the depth buffer.
                             const float u0 = w0 * t.z0 * z_cm;

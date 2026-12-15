@@ -296,6 +296,53 @@ class MetalSplitSpaceSensor(SplitSpaceSensor):
     # Existing callers use this name; dispatch goes to Metal on this subclass.
     render_raw_cuda = render_raw_metal
 
+    def render_from_isaac_states(
+        self,
+        base_pos_w: torch.Tensor,
+        base_quat_wxyz: torch.Tensor,
+        env_origins: torch.Tensor | None = None,
+        dynamic_link_states_w: torch.Tensor | None = None,
+        preconverted_lh_poses: torch.Tensor | None = None,
+        cams_per_world: int | None = None,
+        return_clean: bool = False,
+    ) -> torch.Tensor:
+        """Renders `[N_cams, H, W, 4]` FP16 RGB-D in shared Metal memory from right-handed meter poses."""
+        cam_deg = self.convert_rh_cam_to_cuda_deg(base_pos_w, base_quat_wxyz, env_origins)
+        lh_poses = None
+        if self._has_user_dyn and preconverted_lh_poses is not None:
+            lh_poses = preconverted_lh_poses
+        elif self._has_user_dyn and dynamic_link_states_w is not None:
+            w_origins = env_origins
+            k_cams = int(cams_per_world if cams_per_world is not None else self.cams_per_world)
+            if w_origins is not None and w_origins.shape[0] != dynamic_link_states_w.shape[0] and k_cams > 1:
+                w_origins = w_origins[::k_cams]
+            lh_poses = self.convert_rh_links_to_cuda(dynamic_link_states_w[:, : self.num_links, :7], w_origins)
+
+        n_cams = int(cam_deg.shape[0])
+        obs_buf = self.render_raw_metal(cam_deg, lh_poses_gpu=lh_poses, rgbd=True, cams_per_world=cams_per_world)
+        clean_buf = self.out_rgbd_f16[:n_cams] if hasattr(self, "out_rgbd_f16") else obs_buf
+        max_d = float(self.cfg.max_depth_m)
+
+        obs_rgb = obs_buf[..., :3]
+        obs_depth = obs_buf[..., 3:4].clamp(0.0, max_d)
+        if obs_buf.data_ptr() == clean_buf.data_ptr():
+            # Zero duplicate clamp or tensor allocation when sensor post-DR is inactive (read-only shared views)
+            clean_rgb = obs_rgb
+            clean_depth = obs_depth
+        else:
+            clean_rgb = clean_buf[..., :3]
+            clean_depth = clean_buf[..., 3:4].clamp(0.0, max_d)
+
+        self.data.output = {
+            "rgb": obs_rgb,
+            "distance_to_image_plane": obs_depth,
+            "rgbd": obs_buf,
+            "clean_rgb": clean_rgb,
+            "clean_depth": clean_depth,
+            "clean_rgbd": clean_buf,
+        }
+        return clean_buf if return_clean else obs_buf
+
     def close(self) -> None:
         self._native.close()
 

@@ -1,4 +1,6 @@
 {
+  "_copyright": "Copyright 2026 The SpatialRT Team. All Rights Reserved.",
+  "_spdx_license_identifier": "Apache-2.0",
   "protocol_version": "SpatialRT-Strict-H2H-v1.0 (Gemini-4-Carbon Co-Audited)",
   "timestamp_utc": "2026-12-11T09:53:44Z",
   "backend": "cuda",

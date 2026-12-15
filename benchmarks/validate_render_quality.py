@@ -1,3 +1,5 @@
+# Copyright 2026 The SpatialRT Team. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
 """Independent RGB-D, temporal, clipping, and capacity validation.
 
 Run on macOS: python -m benchmarks.validate_render_quality --backend metal

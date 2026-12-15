@@ -1,3 +1,8 @@
+<!--
+Copyright 2026 The SpatialRT Team. All Rights Reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+
 # Scene Capsules Specification & Baking Guide
 
 SpatialRT replaces per-environment static triangle/BVH replication with a single read-only **Scene Capsule** (`.npz`) shared in GPU HBM across all $N = 1 \dots 65,536$ parallel environments ($O(1)$ static scene memory!).

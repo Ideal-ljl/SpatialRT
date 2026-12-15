@@ -1,3 +1,8 @@
+<!--
+Copyright 2026 The SpatialRT Team. All Rights Reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+
 # Metal CLI and dynamic buffer validation
 
 Validated on 2026-12-15 against `test/pr-4-metal` at `cdb6641`.

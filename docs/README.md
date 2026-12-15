@@ -1,3 +1,8 @@
+<!--
+Copyright 2026 The SpatialRT Team. All Rights Reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+
 # SpatialRT Documentation
 
 SpatialRT renders photorealistic RGB-D for embodied AI without a graphics pipeline: one pure-CUDA operator, SplitSpace, draws every camera of thousands of worlds on one GPU.
@@ -17,7 +22,7 @@ SpatialRT renders photorealistic RGB-D for embodied AI without a graphics pipeli
 
 ## Design
 
-- [Architecture](architecture.md): how SplitSpace splits a frame, the four kernels, and the code layout
+- [Architecture](architecture.md): how SplitSpace splits a frame, the CUDA v4 kernels, and the code layout
 
 ## More
 

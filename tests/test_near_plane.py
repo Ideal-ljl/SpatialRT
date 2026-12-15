@@ -1,3 +1,5 @@
+# Copyright 2026 The SpatialRT Team. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
 """Near-plane integration regressions against independent ray/triangle intersections."""
 
 from __future__ import annotations
@@ -167,6 +169,24 @@ class TestNearPlane(unittest.TestCase):
                 for background_m in (0.06, 5.0):
                     with self.subTest(backend=backend, mode=mode, background=background_m):
                         self.check_case(vertices, faces, backend, mode, background_m)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA v4 tile-index regression")
+    def test_large_mesh_clipped_piece_indices(self):
+        # Only the final triangle is visible. Its two clipped pieces straddle
+        # the uint16/int32 index boundary at 32,768 original triangles.
+        offscreen = np.array([[1, 100, 100], [1, 101, 100], [1, 100, 101]], np.float32)
+        visible = fixtures()["original_failure"]
+        vertices = np.concatenate([offscreen, visible])
+        expected_faces = np.array([[3, 4, 5]], np.int32)
+        for mode in ("gbuffer", "lightfield"):
+            expected, expected_rgb = self.render_case(vertices, expected_faces, "cuda:0", mode)
+            for triangle_count in (32768, 32769):
+                faces = np.tile(np.array([[0, 1, 2]], np.int32), (triangle_count, 1))
+                faces[-1] = expected_faces[0]
+                with self.subTest(mode=mode, triangle_count=triangle_count):
+                    actual, rgb = self.render_case(vertices, faces, "cuda:0", mode)
+                    np.testing.assert_array_equal(actual, expected)
+                    np.testing.assert_array_equal(rgb, expected_rgb)
 
     def test_camera_and_link_transform(self):
         vertices = fixtures()["behind_eye"]

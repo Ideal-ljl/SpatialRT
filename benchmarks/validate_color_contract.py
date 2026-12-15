@@ -1,3 +1,5 @@
+# Copyright 2026 The SpatialRT Team. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
 """Absolute RGB validation with float64 lighting and independent object-space ray intersections.
 
 Checks the documented SpatialRT lighting model, not physical equivalence to a

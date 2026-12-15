@@ -340,6 +340,153 @@ class TestSpatialRTVisualDRGPU(unittest.TestCase):
         self.assertFalse(torch.equal(sensor.visual_dr.cam_intrinsics[1], intr_before[1]))
         self.assertFalse(torch.equal(sensor.visual_dr.cam_intrinsics[5], intr_before[5]))
 
+    def test_rgb_texture_large_multiroom_unaligned_pitch_and_seam_safety(self) -> None:
+        """Verifies 6xS pitch-aligned RGBA8 texture creation for multi-room (P=48, S=256), unaligned S=101, and 0 seam bleed."""
+        # 1. Non-8-multiple S=101 + alternating 255/0 faces across P=4 to verify 32B pitch padding & zero face-seam bleed
+        p_s, s_unaligned = 4, 101
+        rgb_seam = np.zeros((p_s, 6, s_unaligned, s_unaligned, 3), dtype=np.uint8)
+        for f in range(6):
+            rgb_seam[:, f, :, :, :] = 255 if (f % 2 == 0) else 0
+        pos_cm = np.array([[i * 1000.0, 0.0, 0.0] for i in range(p_s)], dtype=np.float32)
+        rad_cm = np.full((p_s, 6, s_unaligned, s_unaligned), 300.0, dtype=np.float32)
+        cap_unaligned = Path(self._tmp.name) / "unaligned_s101.npz"
+        np.savez(cap_unaligned, probes_pos_cm=pos_cm, probes_rgb_u8=rgb_seam, probes_rad_cm=rad_cm)
+
+        s1 = SplitSpaceSensor(
+            SplitSpaceCameraCfg(capsule_path=cap_unaligned, width=128, height=128, fov_deg=110.0),
+            num_envs=p_s,
+            device=self.dev,
+        )
+        self.assertNotEqual(s1._rgb_texture, 0)
+        cam_deg = torch.tensor([[i * 1000.0, 0.0, 0.0, -45.0, 45.0, 0.0] for i in range(p_s)], device=self.dev)
+        out_tex = s1.render_raw_cuda(cam_deg, rgbd=True).clone()
+        s1._rgb_texture = 0
+        out_fb = s1.render_raw_cuda(cam_deg, rgbd=True).clone()
+        self.assertTrue(torch.equal(out_tex[..., 3], out_fb[..., 3]))
+        max_seam_err = float(((out_tex[..., :3].float() - out_fb[..., :3].float()).abs() * 255.0).max().item())
+        self.assertLessEqual(max_seam_err, 1.0)
+        del s1
+
+        # 2. Large multi-room capsule (P=48, S=256 -> 6*S=1536, P*S=12288 <= 65000) must create hardware texture
+        cap_large = Path(self._tmp.name) / "multiroom_p48_s256.npz"
+        np.savez(
+            cap_large,
+            probes_pos_cm=np.zeros((48, 3), dtype=np.float32),
+            probes_rgb_u8=np.full((48, 6, 256, 256, 3), 160, dtype=np.uint8),
+            probes_rad_cm=np.full((48, 6, 256, 256), 400.0, dtype=np.float32),
+        )
+        s2 = SplitSpaceSensor(SplitSpaceCameraCfg(capsule_path=cap_large, width=64, height=64), num_envs=2, device=self.dev)
+        self.assertNotEqual(s2._rgb_texture, 0)
+        del s2
+
+    def test_v4_general_6dof_parity_nadir_and_gbuffer_multiview(self) -> None:
+        """Verifies CUDA v4 general 6-DoF Mode B parity, nadir gimbal-lock immunity, and multi-view Mode A parity."""
+        import math
+
+        reg = self._build_tabletop_registry()
+        n = 8
+        cfg = SplitSpaceCameraCfg(
+            capsule_path=self.cap_path, width=64, height=64, fov_deg=78.0, offset_pos=(0.0, 0.0, 0.0)
+        )
+        sensor = SplitSpaceSensor(cfg, num_envs=n, device=self.dev, dynamic_meshes=reg)
+
+        # 1. Arbitrary moving 6-DoF trajectories (distinct positions, yaws, pitches, rolls)
+        t = torch.linspace(0.0, 2.0 * math.pi, n, device=self.dev)
+        pos = torch.stack([
+            -0.95 + 0.35 * torch.sin(t),
+            0.40 * torch.cos(t),
+            1.10 + 0.20 * torch.sin(t * 2.0),
+        ], dim=-1).contiguous()
+        yaw = 0.45 * torch.sin(t)
+        pitch = 0.30 + 0.10 * torch.cos(t)
+        roll = 0.12 * torch.sin(t * 3.0)
+        cy, sy = torch.cos(yaw * 0.5), torch.sin(yaw * 0.5)
+        cp, sp = torch.cos(pitch * 0.5), torch.sin(pitch * 0.5)
+        cr, sr = torch.cos(roll * 0.5), torch.sin(roll * 0.5)
+        quat = torch.stack([
+            cr * cp * cy + sr * sp * sy,
+            sr * cp * cy - cr * sp * sy,
+            cr * sp * cy + sr * cp * sy,
+            cr * cp * sy - sr * sp * cy,
+        ], dim=-1).contiguous()
+
+        links = torch.zeros((n, 3, 7), dtype=torch.float32, device=self.dev)
+        links[:, :, 3] = 1.0
+        links[:, 0, :3] = torch.tensor([0.35, 0.0, 0.55], device=self.dev)
+        links[:, 1, :3] = torch.tensor([0.30, -0.15, 0.73], device=self.dev)
+        links[:, 2, :3] = torch.tensor([0.38, 0.12, 0.62], device=self.dev)
+
+        out_v4 = sensor.render_from_isaac_states(pos, quat, dynamic_link_states_w=links).clone()
+
+        # Compare against legacy spatialrt_cuda_render_lightfield_batch on identical poses
+        cam_deg = sensor.convert_rh_cam_to_cuda_deg(pos, quat)
+        lh_poses = sensor.convert_rh_links_to_cuda(links)
+        tiles = ((64 + 15) // 16) ** 2
+        legacy_tile_lists = torch.empty((n * tiles * 4096,), dtype=torch.int32, device=self.dev)
+        out_legacy = torch.empty_like(out_v4)
+        stream = torch.cuda.current_stream(self.dev).cuda_stream
+        err = sensor._fn(
+            sensor.v_pos.data_ptr(), sensor.v_nrm.data_ptr(), sensor.v_col.data_ptr(),
+            sensor.v_link.data_ptr(), sensor.tris.data_ptr(),
+            sensor.probes_pos.data_ptr(), sensor.probes_rgb.data_ptr(), sensor.probes_rad.data_ptr(),
+            0, lh_poses.data_ptr(), cam_deg.data_ptr(),
+            sensor.cam_scratch.data_ptr(), sensor.pv_scratch.data_ptr(),
+            sensor.tile_counts.data_ptr(), legacy_tile_lists.data_ptr(), out_legacy.data_ptr(),
+            sensor.P, sensor.S, n, sensor.V, sensor.T, sensor.num_links,
+            64, 64, 78.0, float(cfg.exposure_scale), 0, 1, 1, stream,
+        )
+        self.assertEqual(err, 0)
+        rgb_diff = (out_v4[..., :3].float() - out_legacy[..., :3].float()).abs()
+        mse = float((rgb_diff ** 2).mean().item())
+        psnr = 99.9 if mse < 1e-12 else 10.0 * math.log10(1.0 / mse)
+        dep_leg_clamped = out_legacy[..., 3].float().clamp(0.0, float(cfg.max_depth_m))
+        dep_p95_mm = float(torch.quantile((out_v4[..., 3].float() - dep_leg_clamped).abs().reshape(-1), 0.95).item() * 1000.0)
+        self.assertGreaterEqual(psnr, 44.0)
+        self.assertLessEqual(dep_p95_mm, 15.0)
+
+        # 2. Gimbal-lock-free nadir check (pitch = +90 deg straight down in ROS & OpenGL conventions)
+        s45 = math.sqrt(0.5)
+        nadir_pos = torch.tensor([[0.0, 0.0, 2.2]] * 4, dtype=torch.float32, device=self.dev)
+        nadir_quat = torch.tensor([[s45, 0.0, s45, 0.0]] * 4, dtype=torch.float32, device=self.dev)
+        out_nadir = sensor.render_from_isaac_states(nadir_pos, nadir_quat)
+        self.assertTrue(bool(torch.isfinite(out_nadir).all().item()))
+        self.assertGreater(float(out_nadir[..., 3].float().mean().item()), 0.5)
+
+        # 3. Mode A v4 multi-view GBuffer (B=4) + 12-link contact shadows vs legacy GBuffer kernel
+        reg12 = DynamicMeshRegistry()
+        for i in range(12):
+            reg12.add_box_link((0.10, 0.10, 0.16), color_rgb=(0.3 + 0.05 * i, 0.5, 0.8 - 0.04 * i), name=f"link_{i}")
+        bg_rgb = np.stack([np.full((64, 64, 3), 90 + 30 * b, dtype=np.uint8) for b in range(4)], axis=0)
+        bg_depth = np.stack([np.full((64, 64), 200.0 + 25.0 * b, dtype=np.float32) for b in range(4)], axis=0)
+        gs = GBufferSplitSpaceSensor(reg12, bg_rgb, bg_depth, max_envs=8, fov_deg=78.0, device=self.dev)
+        g_poses = torch.zeros((8, 12, 7), dtype=torch.float32, device=self.dev)
+        g_poses[:, :, 6] = 1.0
+        for li in range(12):
+            g_poses[:, li, 0] = 35.0
+            g_poses[:, li, 1] = -25.0 + 4.5 * li
+            g_poses[:, li, 2] = 5.0 + 4.0 * li
+        g_cams = torch.tensor([[-75.0, 0.0, 50.0, -22.0, 0.0, 0.0]], dtype=torch.float32, device=self.dev).expand(8, 6).contiguous()
+        g_bg_idx = (torch.arange(8, dtype=torch.int32, device=self.dev) % 4).contiguous()
+        g_v4 = gs.render(g_poses, g_cams, bg_indices_gpu=g_bg_idx, rgbd=True).clone()
+
+        g_leg = torch.empty_like(g_v4)
+        g_leg_tl = torch.empty((8 * tiles * 4096,), dtype=torch.int32, device=self.dev)
+        err_g = gs._fn(
+            gs.v_pos.data_ptr(), gs.v_nrm.data_ptr(), gs.v_col.data_ptr(),
+            gs.v_link.data_ptr(), gs.tris.data_ptr(),
+            gs.bg_rgb.data_ptr(), gs.bg_depth.data_ptr(),
+            g_poses.data_ptr(), g_cams.data_ptr(), g_bg_idx.data_ptr(),
+            gs.cam_scratch.data_ptr(), gs.pv_scratch.data_ptr(),
+            gs.tile_counts.data_ptr(), g_leg_tl.data_ptr(), g_leg.data_ptr(),
+            8, gs.V, gs.T, gs.num_links, 64, 64, 78.0, float(gs.exposure_scale), 1, 1, stream,
+        )
+        self.assertEqual(err_g, 0)
+        g_mse = float(((g_v4[..., :3].float() - g_leg[..., :3].float()) ** 2).mean().item())
+        g_psnr = 99.9 if g_mse < 1e-12 else 10.0 * math.log10(1.0 / g_mse)
+        g_dmae_mm = float((g_v4[..., 3].float() - g_leg[..., 3].float()).abs().mean().item() * 1000.0)
+        self.assertGreaterEqual(g_psnr, 50.0)
+        self.assertLessEqual(g_dmae_mm, 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

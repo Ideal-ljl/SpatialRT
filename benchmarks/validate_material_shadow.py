@@ -1,3 +1,5 @@
+# Copyright 2026 The SpatialRT Team. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
 """Characterize contact-shadow behavior and material modes on either backend.
 
 Property checks do not certify physical lighting. In particular, shape and link

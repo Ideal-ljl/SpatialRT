@@ -1,0 +1,86 @@
+# Copyright 2026 The SpatialRT Team. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+cff-version: 1.2.0
+message: "If SpatialRT helps your research or software, please cite our technical report below."
+title: "SpatialRT: Over 200x Acceleration for Photorealistic Embodied Simulation"
+type: software
+license: Apache-2.0
+version: "0.1.0"
+date-released: "2026-12-09"
+url: "https://www.spatialrt.com/"
+repository-code: "https://github.com/SHAILAB-IPEC/SpatialRT"
+authors:
+  - family-names: Qin
+    given-names: Xukun
+    email: qinxukun@pjlab.org.cn
+    affiliation: "Shanghai Artificial Intelligence Laboratory"
+  - family-names: Zhang
+    given-names: Pingrui
+    affiliation: "Shanghai Artificial Intelligence Laboratory"
+  - family-names: Wang
+    given-names: Haotian
+    affiliation: "Shanghai Artificial Intelligence Laboratory"
+  - family-names: Gao
+    given-names: Xianqiang
+    affiliation: "Shanghai Artificial Intelligence Laboratory"
+  - family-names: You
+    given-names: Zhongrui
+    affiliation: "Shanghai Artificial Intelligence Laboratory"
+  - family-names: Liu
+    given-names: Junli
+    affiliation: "Shanghai Artificial Intelligence Laboratory"
+  - family-names: Qu
+    given-names: Delin
+    affiliation: "Shanghai Artificial Intelligence Laboratory"
+  - family-names: Bao
+    given-names: Jiacheng
+    affiliation: "Shanghai Artificial Intelligence Laboratory"
+  - family-names: Yang
+    given-names: Haoran
+    affiliation: "Shanghai Artificial Intelligence Laboratory"
+  - family-names: Li
+    given-names: Zhen
+    affiliation: "Shanghai Artificial Intelligence Laboratory"
+  - family-names: Wang
+    given-names: Dong
+    affiliation: "Shanghai Artificial Intelligence Laboratory"
+  - family-names: Wang
+    given-names: Zhigang
+    affiliation: "Shanghai Artificial Intelligence Laboratory"
+  - family-names: Zhao
+    given-names: Bin
+    email: binzhao111@gmail.com
+    affiliation: "Shanghai Artificial Intelligence Laboratory; Northwestern Polytechnical University"
+preferred-citation:
+  type: article
+  title: "SpatialRT: Over 200x Acceleration for Photorealistic Embodied Simulation"
+  journal: "arXiv preprint arXiv:2612.14607"
+  year: 2026
+  url: "https://arxiv.org/abs/2612.14607"
+  authors:
+    - family-names: Qin
+      given-names: Xukun
+    - family-names: Zhang
+      given-names: Pingrui
+    - family-names: Wang
+      given-names: Haotian
+    - family-names: Gao
+      given-names: Xianqiang
+    - family-names: You
+      given-names: Zhongrui
+    - family-names: Liu
+      given-names: Junli
+    - family-names: Qu
+      given-names: Delin
+    - family-names: Bao
+      given-names: Jiacheng
+    - family-names: Yang
+      given-names: Haoran
+    - family-names: Li
+      given-names: Zhen
+    - family-names: Wang
+      given-names: Dong
+    - family-names: Wang
+      given-names: Zhigang
+    - family-names: Zhao
+      given-names: Bin

@@ -1,3 +1,8 @@
+<!--
+Copyright 2026 The SpatialRT Team. All Rights Reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+
 # Near-plane clipping fix
 
 Validated on 2026-12-15 on native Metal (Apple M4 Pro) and CUDA (NVIDIA H100).

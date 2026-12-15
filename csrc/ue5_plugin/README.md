@@ -1,3 +1,8 @@
+<!--
+Copyright 2026 The SpatialRT Team. All Rights Reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+
 # Unreal Engine 5.8.2 Native C++ Plugin Bridge (`SpatialRTRLBatch.inl`)
 
 `SpatialRTRLBatch.inl` implements **SpatialRT**'s native Unreal Engine 5.8.2 in-place batch sensor and zero-copy POSIX `/dev/shm` bridge for:

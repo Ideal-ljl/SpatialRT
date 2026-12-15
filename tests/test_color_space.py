@@ -1,3 +1,5 @@
+# Copyright 2026 The SpatialRT Team. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
 """Color contracts across material ingestion, adapters, baking and native rendering."""
 
 import importlib.util

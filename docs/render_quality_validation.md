@@ -1,3 +1,8 @@
+<!--
+Copyright 2026 The SpatialRT Team. All Rights Reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+
 # Render quality and visual control validation
 
 Follow-up: the dynamic-triangle near-plane failure below has now been fixed on

@@ -1,3 +1,8 @@
+<!--
+Copyright 2026 The SpatialRT Team. All Rights Reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+
 # SpatialRT 华为昇腾 NPU 原生算子后端 (`ascend_npu/`)
 
 > **纯 Ascend C (`dav-c220-vec`) 独立实现的 SplitSpace 具身视觉渲染算子（支持昇腾 910B / 910C）**  
