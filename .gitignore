@@ -44,6 +44,8 @@ benchmarks/results/
 # Kernel source copied into wheels at build time and prebuilt kernels (the source lives in csrc/)
 spatialrt/_csrc/
 spatialrt/_bin/
+rocm_hip/_include/
+rocm_hip/_lib/
 
 # Testing & tooling
 .pytest_cache/
