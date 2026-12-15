@@ -1,11 +1,13 @@
 // Copyright 2026 The SpatialRT Team. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 //
-// Standalone Mode-B HIP port derived from SpatialRT csrc/splitspace_kernels.cu.
-// Upstream contract revision 75a88d5, source SHA-256
-// f808a27da23b5ed06997bd8c9982cae61a28d7714024856c24e10abad3495637.
-// The raw capsule fallback preserves the current Mode-B Scene Capsule, camera,
-// pose and FP16 RGB-D contracts; CUDA texture acceleration is not exposed.
+// Standalone Mode-B HIP port on upstream baseline 80c1dbc. Raw tensor/coordinate
+// compatibility was audited against CUDA v4 commit
+// d7537b38dc45fde01c1535ef83dd4ae1a45aa029, csrc/splitspace_kernels.cu
+// SHA-256 03262062e92ffb6be0829a74b6ed9c3f514a040a55af117d941b11cd5aefdf72.
+// This raw capsule fallback is not the CUDA v4 algorithm, high-level Isaac API,
+// or a performance-equivalent implementation; CUDA texture acceleration is not
+// exposed.
 // Generated with hipify-clang, renamed for HIP, adjusted for host alignment,
 // immediate hipMemsetAsync error propagation, and null-safe optional scratch.
 // SpatialRT standalone Mode-B Light-Field SplitSpace operator
@@ -285,13 +287,55 @@ __global__ void k_bin_triangles(
 }
 
 struct SharedTri {
-    float x0, y0, z0, r0, g0, b0;
-    float x1, y1, z1, r1, g1, b1;
-    float x2, y2, z2, r2, g2, b2;
-    float inv_area;
+    float e0a, e0b, e0c;
+    float e1a, e1b, e1c;
+    float z2, dz0, dz1;
+    float r2, dr0, dr1;
+    float g2, dg0, dg1;
+    float b2, db0, db1;
     float mat;
     int tri_id;
 };
+
+// CUDA v4's pre-normalized edge equations keep the edge tolerance in
+// barycentric units, independent of projected triangle area.
+__device__ __forceinline__ SharedTri make_shared_tri(
+    const SpatialRTProjVert& a_in, const SpatialRTProjVert& b_in,
+    const SpatialRTProjVert& c_in, int tri_id
+) {
+    SpatialRTProjVert a = a_in, b = b_in, c = c_in;
+    float area = (b.sx - a.sx) * (c.sy - a.sy) -
+                 (b.sy - a.sy) * (c.sx - a.sx);
+    if (area < 0.0f) {
+        SpatialRTProjVert tmp = b; b = c; c = tmp;
+        area = -area;
+    }
+    SharedTri st;
+    if (area > 1e-6f) {
+        float inv_a = 1.0f / area;
+        st.e0a = -(c.sy - b.sy) * inv_a;
+        st.e0b =  (c.sx - b.sx) * inv_a;
+        st.e0c = -(st.e0a * b.sx + st.e0b * b.sy);
+        st.e1a = -(a.sy - c.sy) * inv_a;
+        st.e1b =  (a.sx - c.sx) * inv_a;
+        st.e1c = -(st.e1a * c.sx + st.e1b * c.sy);
+        st.z2 = c.inv_z; st.dz0 = a.inv_z - c.inv_z; st.dz1 = b.inv_z - c.inv_z;
+        st.r2 = c.r; st.dr0 = a.r - c.r; st.dr1 = b.r - c.r;
+        st.g2 = c.g; st.dg0 = a.g - c.g; st.dg1 = b.g - c.g;
+        st.b2 = c.b; st.db0 = a.b - c.b; st.db1 = b.b - c.b;
+        st.mat = (a.pad < -1.5f && b.pad < -1.5f && c.pad < -1.5f) ? -2.0f : 0.0f;
+    } else {
+        st.e0a = 0.0f; st.e0b = 0.0f; st.e0c = -1.0f;
+        st.e1a = 0.0f; st.e1b = 0.0f; st.e1c = -1.0f;
+        st.z2 = 0.0f; st.dz0 = 0.0f; st.dz1 = 0.0f;
+        st.r2 = 0.0f; st.dr0 = 0.0f; st.dr1 = 0.0f;
+        st.g2 = 0.0f; st.dg0 = 0.0f; st.dg1 = 0.0f;
+        st.b2 = 0.0f; st.db0 = 0.0f; st.db1 = 0.0f;
+        st.mat = 0.0f;
+    }
+    st.tri_id = tri_id;
+    return st;
+}
 
 __device__ __forceinline__ float hash2d_oak(float x, float y) {
     float h = sinf(x * 127.1f + y * 311.7f) * 43758.5453f;
@@ -643,19 +687,7 @@ __global__ void k_raster_lightfield_tiles(
             SpatialRTProjVert a = pv[tris[tri_id * 3 + 0]];
             SpatialRTProjVert b = pv[tris[tri_id * 3 + 1]];
             SpatialRTProjVert c = pv[tris[tri_id * 3 + 2]];
-            float area = (b.sx - a.sx) * (c.sy - a.sy) - (b.sy - a.sy) * (c.sx - a.sx);
-            SharedTri st;
-            if (area < 0.0f) {
-                SpatialRTProjVert tmp = b; b = c; c = tmp;
-                area = -area;
-            }
-            st.x0 = a.sx; st.y0 = a.sy; st.z0 = a.inv_z; st.r0 = a.r; st.g0 = a.g; st.b0 = a.b;
-            st.x1 = b.sx; st.y1 = b.sy; st.z1 = b.inv_z; st.r1 = b.r; st.g1 = b.g; st.b1 = b.b;
-            st.x2 = c.sx; st.y2 = c.sy; st.z2 = c.inv_z; st.r2 = c.r; st.g2 = c.g; st.b2 = c.b;
-            st.inv_area = (area > 1e-6f) ? (1.0f / area) : 0.0f;
-            st.mat = (a.pad < -1.5f && b.pad < -1.5f && c.pad < -1.5f) ? -2.0f : 0.0f;
-            st.tri_id = tri_id;
-            s_tris[lin_tid] = st;
+            s_tris[lin_tid] = make_shared_tri(a, b, c, tri_id);
         }
         __syncthreads();
 
@@ -663,24 +695,20 @@ __global__ void k_raster_lightfield_tiles(
             #pragma unroll 4
             for (int k = 0; k < chunk; ++k) {
                 const SharedTri& t = s_tris[k];
-                if (t.inv_area == 0.0f) continue;
-                float w0 = (t.x2 - t.x1) * (sample_y - t.y1) - (t.y2 - t.y1) * (sample_x - t.x1);
-                float w1 = (t.x0 - t.x2) * (sample_y - t.y2) - (t.y0 - t.y2) * (sample_x - t.x2);
-                float w2 = (t.x1 - t.x0) * (sample_y - t.y0) - (t.y1 - t.y0) * (sample_x - t.x0);
-                if (w0 >= 0.0f && w1 >= 0.0f && w2 >= 0.0f) {
-                    w0 *= t.inv_area;
-                    w1 *= t.inv_area;
-                    w2 *= t.inv_area;
-                    float iz = w0 * t.z0 + w1 * t.z1 + w2 * t.z2;
+                float w0 = fmaf(t.e0a, sample_x, fmaf(t.e0b, sample_y, t.e0c));
+                if (w0 >= -1e-6f) {
+                    float w1 = fmaf(t.e1a, sample_x, fmaf(t.e1b, sample_y, t.e1c));
+                    if (w1 < -1e-6f || (w0 + w1) > 1.0f + 1e-6f) continue;
+                    float iz = fmaf(w0, t.dz0, fmaf(w1, t.dz1, t.z2));
                     if (iz > 1e-6f) {
                         float z_cm = 1.0f / iz;
                         // HIP deterministic tie semantic: bitwise-equal depth only; CUDA parity is not claimed.
                         if (z_cm < best_z || (best_tri_id != 0x7fffffff && z_cm == best_z && t.tri_id < best_tri_id)) {
                             best_z = z_cm;
                             best_tri_id = t.tri_id;
-                            best_r = w0 * t.r0 + w1 * t.r1 + w2 * t.r2;
-                            best_g = w0 * t.g0 + w1 * t.g1 + w2 * t.g2;
-                            best_b = w0 * t.b0 + w1 * t.b1 + w2 * t.b2;
+                            best_r = fmaf(w0, t.dr0, fmaf(w1, t.dr1, t.r2));
+                            best_g = fmaf(w0, t.dg0, fmaf(w1, t.dg1, t.g2));
+                            best_b = fmaf(w0, t.db0, fmaf(w1, t.db1, t.b2));
                             best_mat = t.mat;
                         }
                     }

@@ -237,3 +237,71 @@ def test_current_stream_ordering_and_recorded_lifetimes():
     stream.synchronize()
     assert consumed.data_ptr() != output_ptr
     assert torch.equal(consumed, expected)
+
+
+def _constant_sphere_fixture(*, camera, radius_cm=200.0, h=17, w=17):
+    device = torch.device("cuda")
+    empty = (
+        torch.empty((0, 3), dtype=torch.float32, device=device),
+        torch.empty((0, 3), dtype=torch.float32, device=device),
+        torch.empty((0, 4), dtype=torch.float32, device=device),
+        torch.empty((0,), dtype=torch.int32, device=device),
+        torch.empty((0, 3), dtype=torch.int32, device=device),
+    )
+    probes_pos = torch.zeros((1, 3), dtype=torch.float32, device=device)
+    rgb = torch.tensor([64, 128, 192], dtype=torch.uint8, device=device)
+    probes_rgb = rgb.view(1, 1, 1, 1, 3).expand(1, 6, 8, 8, 3).contiguous()
+    probes_rad = torch.full((1, 6, 8, 8), radius_cm,
+                            dtype=torch.float32, device=device)
+    poses = torch.empty((1, 0, 7), dtype=torch.float32, device=device)
+    cams = torch.tensor([camera], dtype=torch.float32, device=device)
+    return (*empty, probes_pos, probes_rgb, probes_rad, poses, cams), (h, w)
+
+
+def test_independent_constant_sphere_center_ray_oracle_nonidentity_camera():
+    camera = [10.0, -20.0, 15.0, 20.0, 35.0, 12.0]
+    args, (h, w) = _constant_sphere_fixture(camera=camera)
+    out = render_out(args, h, w, make_workspaces(torch, args, h, w),
+                     cams_per_world=1).clone()
+    torch.cuda.synchronize()
+
+    # Independent analytic ray/sphere intersection. This deliberately does not
+    # call a SpatialRT camera or rendering helper to generate the expected value.
+    pitch, yaw = (math.radians(camera[3]), math.radians(camera[4]))
+    direction = (math.cos(pitch) * math.cos(yaw),
+                 math.cos(pitch) * math.sin(yaw), math.sin(pitch))
+    eye = camera[:3]
+    eye_dot_dir = sum(a * b for a, b in zip(eye, direction))
+    eye_norm_sq = sum(a * a for a in eye)
+    expected_cm = -eye_dot_dir + math.sqrt(
+        eye_dot_dir * eye_dot_dir + 200.0 * 200.0 - eye_norm_sq)
+    center = out[0, h // 2, w // 2].float().cpu()
+    expected_rgb = torch.tensor([64.0, 128.0, 192.0]) / 255.0
+    assert torch.allclose(center[:3], expected_rgb, atol=6e-4, rtol=0.0)
+    assert center[3].item() == pytest.approx(expected_cm * 0.01, abs=2e-3)
+
+
+def test_shared_edge_two_triangle_quad_has_no_background_crack():
+    args, (h, w) = _constant_sphere_fixture(camera=[0, 0, 0, 0, 0, 0])
+    focal = (0.5 * w) / math.tan(0.5 * math.radians(120.0))
+    edge = 100.0 * 6.0 / focal
+    v_pos = torch.tensor([
+        [100.0, -edge, edge], [100.0, edge, edge],
+        [100.0, edge, -edge], [100.0, -edge, -edge],
+    ], dtype=torch.float32, device="cuda")
+    v_nrm = torch.tensor([[-1.0, 0.0, 0.0]] * 4,
+                         dtype=torch.float32, device="cuda")
+    v_col = torch.tensor([[1.0, 0.1, 0.05, -1.0]] * 4,
+                         dtype=torch.float32, device="cuda")
+    v_link = torch.zeros(4, dtype=torch.int32, device="cuda")
+    tris = torch.tensor([[0, 1, 2], [0, 2, 3]], dtype=torch.int32, device="cuda")
+    poses = torch.zeros((1, 1, 7), dtype=torch.float32, device="cuda")
+    poses[..., 6] = 1.0
+    dynamic_args = (v_pos, v_nrm, v_col, v_link, tris, *args[5:8], poses, args[9])
+    out = render_out(dynamic_args, h, w,
+                     make_workspaces(torch, dynamic_args, h, w),
+                     cams_per_world=1).clone()
+    torch.cuda.synchronize()
+
+    shared_edge_depth = out[0, 3:14, 3:14, 3].diagonal().float()
+    assert torch.all(shared_edge_depth == torch.tensor(1.0, device="cuda"))

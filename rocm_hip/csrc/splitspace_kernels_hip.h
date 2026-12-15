@@ -1,8 +1,12 @@
 // Copyright 2026 The SpatialRT Team. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 //
-// Standalone Mode-B HIP API derived from SpatialRT csrc/splitspace_kernels.h.
-// Compatible with upstream revision 75a88d5 Mode-B tensor/coordinate contract.
+// Standalone Mode-B HIP API on upstream baseline 80c1dbc. Compatibility was
+// audited against CUDA v4 commit d7537b38dc45fde01c1535ef83dd4ae1a45aa029,
+// csrc/splitspace_kernels.cu SHA-256
+// 03262062e92ffb6be0829a74b6ed9c3f514a040a55af117d941b11cd5aefdf72.
+// Compatibility is limited to the raw Scene Capsule tensor/coordinate contract;
+// this is not CUDA v4 algorithm, high-level Isaac API, or performance parity.
 // Output is device-resident FP16 RGB-D [N_cams, H, W, 4].
 // Zero graphics-API, zero Vulkan/OpenGL context, and zero hardware RT-Core dependency.
 

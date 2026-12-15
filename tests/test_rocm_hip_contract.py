@@ -25,7 +25,7 @@ def test_explicit_import_is_lazy_and_does_not_load_torch() -> None:
     assert callable(module.ensure_spatialrt_hip_lib)
 
 
-def test_backend_is_mode_b_only_and_uses_current_upstream_contract() -> None:
+def test_backend_is_mode_b_only_and_pins_v4_provenance_without_parity_claim() -> None:
     header = _text("csrc/splitspace_kernels_hip.h")
     kernel = _text("csrc/splitspace_kernels_hip.hip")
     assert "SpatialRTRenderLightFieldBatchDesc" in header
@@ -35,8 +35,14 @@ def test_backend_is_mode_b_only_and_uses_current_upstream_contract() -> None:
     assert "VisualDR" not in header
     assert "ESDF" not in header
     assert "[N_cams, H, W, 4]" in header
-    assert "75a88d5" in kernel
-    assert "f808a27da23b5ed06997bd8c9982cae61a28d7714024856c24e10abad3495637" in kernel
+    for text in (header, kernel):
+        assert "80c1dbc" in text
+        assert "d7537b38dc45fde01c1535ef83dd4ae1a45aa029" in text
+        assert "03262062e92ffb6be0829a74b6ed9c3f514a040a55af117d941b11cd5aefdf72" in text
+    assert "tensor/coordinate contract" in header
+    assert "algorithm" in header
+    assert "high-level Isaac" in header
+    assert "performance" in header
 
 
 def test_build_is_portable_and_dependency_minimal() -> None:
@@ -114,7 +120,16 @@ def test_readme_has_bounded_support_matrix_and_limitations() -> None:
         "current stream", "submitted, not completed", "CMAKE_HIP_ARCHITECTURES",
         "PYTORCH_ROCM_ARCH",
         "qualification-only",
+        "80c1dbc",
+        "d7537b38dc45fde01c1535ef83dd4ae1a45aa029",
+        "03262062e92ffb6be0829a74b6ed9c3f514a040a55af117d941b11cd5aefdf72",
+        "Euler",
+        "nadir",
+        "high-level Isaac",
+        "dynamic tile-list",
+        "scratch chunking",
     ):
         assert required in readme
     assert "all AMD" not in readme
     assert "CUDA-equivalent" not in readme
+    assert "preserves the current" not in readme

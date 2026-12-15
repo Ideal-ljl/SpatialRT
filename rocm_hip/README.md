@@ -2,7 +2,9 @@
 
 This directory is an isolated, explicit-import ROCm/HIP backend for SpatialRT's **Mode-B spherical light-field plus dynamic articulated mesh** path. It does not change `SplitSpaceSensor`, the default CUDA build, dispatch, or top-level `import spatialrt` behavior.
 
-The HIP source is an Apache-2.0 port derived from `csrc/splitspace_kernels.cu` at upstream revision `75a88d5` (source SHA-256 `f808a27da23b5ed06997bd8c9982cae61a28d7714024856c24e10abad3495637`). It preserves the current Scene Capsule coordinates and tensors: probe positions/radii and camera/link poses use the existing left-handed-centimeter kernel contract; cameras are `[N,6]`, link poses are `[N_worlds,L,7]`, and output remains device-resident FP16 RGB-D `[N,H,W,4]`.
+This branch is based on upstream `80c1dbc`. Its compatibility reference is CUDA v4 commit `d7537b38dc45fde01c1535ef83dd4ae1a45aa029`; the authoritative `csrc/splitspace_kernels.cu` SHA-256 is `03262062e92ffb6be0829a74b6ed9c3f514a040a55af117d941b11cd5aefdf72`. Compatibility is deliberately limited to the raw Mode-B Scene Capsule tensor/coordinate contract: probe positions/radii and camera/link poses use the left-handed-centimeter kernel contract; cameras are `[N,6]`, link poses are `[N_worlds,L,7]`, and output is device-resident FP16 RGB-D `[N,H,W,4]`. The HIP implementation is **not** the CUDA v4 algorithm, high-level Isaac API, or a performance-equivalent implementation.
+
+The HIP entry point consumes preconverted camera Euler tensors `[x,y,z,pitch,yaw,roll]`; it does not perform CUDA v4's fused high-level Isaac state preparation. Callers must do that conversion before dispatch. This Euler interface retains the usual nadir/gimbal limitation, so CUDA v4's zero-nadir-gimbal-lock claim does not apply here.
 
 ## Bounded support matrix
 
@@ -19,7 +21,7 @@ The HIP source is an Apache-2.0 port derived from `csrc/splitspace_kernels.cu` a
 | CUDA texture-accelerated capsule sampling | Not exposed; raw capsule fallback only |
 | Other AMD architectures / MI300 | Untested |
 
-This first backend makes no broad AMD support, production-readiness, or full CUDA feature/performance parity claim.
+This first backend makes no broad AMD support, production-readiness, CUDA v4 algorithm equivalence, high-level API equivalence, or CUDA feature/performance parity claim.
 
 ## Prerequisites
 
@@ -89,7 +91,7 @@ MI210 build and runtime matrix:
 ROCR_VISIBLE_DEVICES=0 python -m pytest tests/test_rocm_hip_mi210.py -q
 ```
 
-The hardware test covers build/import/smoke, B1/B32/B256/B1024, exact physical-B1024 equality with concatenated 4x physical-B256 through the same HIP implementation, B1025 pre-device rejection, current-stream ordering/lifetime, reusable pointers, and finite FP16 `[N,H,W,4]` output. The decomposition equality is an isolation check, not an independent renderer oracle.
+The hardware test covers build/import/smoke, B1/B32/B256/B1024, exact physical-B1024 equality with concatenated 4x physical-B256 through the same HIP implementation, B1025 pre-device rejection, current-stream ordering/lifetime, reusable pointers, a two-triangle shared-edge no-crack fixture, and finite FP16 `[N,H,W,4]` output. A separate analytic constant-sphere center-ray test checks one explicit nonidentity-camera RGB-D value without using the HIP implementation to generate expected output. The decomposition equality is an isolation check, not an independent renderer oracle.
 
 Setting `SPATIALRT_HIP_QUALIFICATION=1` before building the adapter enables
 qualification-only private stage counters used by these tests. Default builds contain
@@ -102,3 +104,4 @@ no counters or hooks; they are not public API.
 - No CUDA texture-object acceleration; raw probe RGB is read directly.
 - Device tensor contents are trusted and are not semantically scanned.
 - `P`, `S`, geometry, image, pixel, tile, and physical batch limits are intentionally bounded and fail closed.
+- ABI `0x000100`, `N <= 1024`, and the fixed `4096 x int32` per-tile workspace remain unchanged in this first PR. A dynamic tile-list/`uint16` workspace and native scratch chunking are follow-up performance PRs, not part of this correctness/provenance change.
