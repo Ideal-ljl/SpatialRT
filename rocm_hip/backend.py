@@ -4,14 +4,148 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib
+import json
 import os
+import platform
+import shutil
 import subprocess
 import sys
+import sysconfig
+import tempfile
 from pathlib import Path
 from typing import Any
 
 _ROOT = Path(__file__).resolve().parent
+_STAMP_NAME = ".build-fingerprint.json"
+_FINGERPRINT_FORMAT = 1
+_SOURCE_FILES = (
+    "CMakeLists.txt",
+    "setup.py",
+    "backend.py",
+    "csrc/splitspace_kernels_hip.h",
+    "csrc/splitspace_kernels_hip.hip",
+    "csrc/torch_adapter.cpp",
+)
+
+
+def _requested_arch() -> str:
+    cmake_arch = os.environ.get("CMAKE_HIP_ARCHITECTURES")
+    torch_arch = os.environ.get("PYTORCH_ROCM_ARCH")
+    if cmake_arch and torch_arch and cmake_arch != torch_arch:
+        raise RuntimeError("CMAKE_HIP_ARCHITECTURES and PYTORCH_ROCM_ARCH must match")
+    arch = cmake_arch or torch_arch
+    if not arch:
+        raise RuntimeError("Set CMAKE_HIP_ARCHITECTURES or PYTORCH_ROCM_ARCH")
+    return arch
+
+
+def _tool_identity(command: list[str]) -> str:
+    executable = shutil.which(command[0])
+    if executable is None:
+        return "not-found"
+    try:
+        result = subprocess.run(
+            [executable, *command[1:]],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        return f"{executable}:error:{type(error).__name__}"
+    output = "\n".join(part.strip() for part in (result.stdout, result.stderr) if part.strip())
+    return f"{executable}:exit={result.returncode}:{output}"
+
+
+def _runtime_identity() -> dict[str, str]:
+    torch = importlib.import_module("torch")
+    return {
+        "torch_version": str(torch.__version__),
+        "torch_hip_version": str(torch.version.hip),
+        "python_version": platform.python_version(),
+        "python_soabi": str(sysconfig.get_config_var("SOABI")),
+        "python_ext_suffix": str(sysconfig.get_config_var("EXT_SUFFIX")),
+        "hipcc": _tool_identity(["hipcc", "--version"]),
+        "cmake": _tool_identity(["cmake", "--version"]),
+    }
+
+
+def _build_fingerprint(root: Path, arch: str) -> dict[str, Any]:
+    source_hashes = {
+        relative: hashlib.sha256((root / relative).read_bytes()).hexdigest()
+        for relative in _SOURCE_FILES
+    }
+    inputs = {
+        "architecture": {
+            "CMAKE_HIP_ARCHITECTURES": os.environ.get("CMAKE_HIP_ARCHITECTURES"),
+            "PYTORCH_ROCM_ARCH": os.environ.get("PYTORCH_ROCM_ARCH"),
+            "effective": arch,
+        },
+        "build_options": {
+            "ROCM_HOME": os.environ.get("ROCM_HOME"),
+            "SPATIALRT_HIP_QUALIFICATION": os.environ.get("SPATIALRT_HIP_QUALIFICATION", "0"),
+        },
+        "runtime": _runtime_identity(),
+        "source_sha256": source_hashes,
+    }
+    encoded = json.dumps(inputs, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return {
+        "format": _FINGERPRINT_FORMAT,
+        "fingerprint": hashlib.sha256(encoded).hexdigest(),
+        "inputs": inputs,
+    }
+
+
+def _artifacts_complete(root: Path) -> bool:
+    extensions = list(root.glob("_C*.so"))
+    return (
+        (root / "_lib" / "libspatialrt_hip.so").is_file()
+        and (root / "_include" / "splitspace_kernels_hip.h").is_file()
+        and len(extensions) == 1
+    )
+
+
+def _read_stamp(root: Path) -> dict[str, Any] | None:
+    try:
+        value = json.loads((root / _STAMP_NAME).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _require_controlled_root(root: Path) -> Path:
+    resolved = root.resolve()
+    if resolved.name != "rocm_hip":
+        raise RuntimeError("refusing to manage build artifacts outside a rocm_hip directory")
+    return resolved
+
+
+def _clean_build_artifacts(root: Path) -> None:
+    root = _require_controlled_root(root)
+    for directory_name in ("build", "_lib", "_include"):
+        shutil.rmtree(root / directory_name, ignore_errors=True)
+    for extension in root.glob("_C*.so"):
+        extension.unlink(missing_ok=True)
+    (root / _STAMP_NAME).unlink(missing_ok=True)
+    for temporary_stamp in root.glob(f"{_STAMP_NAME}.tmp-*"):
+        temporary_stamp.unlink(missing_ok=True)
+
+
+def _write_stamp_atomic(root: Path, stamp: dict[str, Any]) -> None:
+    root = _require_controlled_root(root)
+    descriptor, temporary_name = tempfile.mkstemp(prefix=f"{_STAMP_NAME}.tmp-", dir=root)
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            json.dump(stamp, stream, sort_keys=True, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, root / _STAMP_NAME)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def ensure_spatialrt_hip_lib(*, build: bool = True) -> Path:
@@ -19,29 +153,32 @@ def ensure_spatialrt_hip_lib(*, build: bool = True) -> Path:
 
     No ROCm or torch import occurs until this function is explicitly called.
     """
-    library = _ROOT / "_lib" / "libspatialrt_hip.so"
-    extension = next(_ROOT.glob("_C*.so"), None)
-    if library.is_file() and extension is not None:
+    root = _require_controlled_root(_ROOT)
+    library = root / "_lib" / "libspatialrt_hip.so"
+    arch = _requested_arch()
+    fingerprint = _build_fingerprint(root, arch)
+    if _artifacts_complete(root) and _read_stamp(root) == fingerprint:
         importlib.import_module("rocm_hip._C")
         return library
     if not build:
-        raise RuntimeError("ROCm/HIP backend is not built")
-    arch = os.environ.get("CMAKE_HIP_ARCHITECTURES") or os.environ.get("PYTORCH_ROCM_ARCH")
-    if not arch:
-        raise RuntimeError("Set CMAKE_HIP_ARCHITECTURES or PYTORCH_ROCM_ARCH")
-    if not library.is_file():
-        build_dir = _ROOT / "build"
-        subprocess.run([
-            "cmake", "-S", str(_ROOT), "-B", str(build_dir),
-            f"-DCMAKE_HIP_ARCHITECTURES={arch}", f"-DCMAKE_INSTALL_PREFIX={_ROOT}",
-        ], check=True)
-        subprocess.run(["cmake", "--build", str(build_dir), "--target", "install", "-j"], check=True)
+        raise RuntimeError("ROCm/HIP backend has no matching complete build")
+    _clean_build_artifacts(root)
+    build_dir = root / "build"
+    subprocess.run([
+        "cmake", "-S", str(root), "-B", str(build_dir),
+        f"-DCMAKE_HIP_ARCHITECTURES={arch}", f"-DCMAKE_INSTALL_PREFIX={root}",
+    ], check=True)
+    subprocess.run(["cmake", "--build", str(build_dir), "--target", "install", "-j"], check=True)
     env = os.environ.copy()
-    env.setdefault("PYTORCH_ROCM_ARCH", arch)
-    subprocess.run([sys.executable, str(_ROOT / "setup.py"), "build_ext", "--inplace"],
-                   cwd=_ROOT, env=env, check=True)
+    env["PYTORCH_ROCM_ARCH"] = arch
+    subprocess.run([
+        sys.executable, str(root / "setup.py"), "build_ext", "--inplace", "--force",
+    ], cwd=root, env=env, check=True)
     importlib.invalidate_caches()
     importlib.import_module("rocm_hip._C")
+    if not _artifacts_complete(root):
+        raise RuntimeError("ROCm/HIP build completed without all required artifacts")
+    _write_stamp_atomic(root, fingerprint)
     return library
 
 

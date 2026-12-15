@@ -49,6 +49,17 @@ def test_build_is_portable_and_dependency_minimal() -> None:
         assert forbidden not in setup
 
 
+def test_native_and_package_versions_are_consistently_v0_1_0() -> None:
+    header = _text("csrc/splitspace_kernels_hip.h")
+    kernel = _text("csrc/splitspace_kernels_hip.hip")
+    adapter = _text("csrc/torch_adapter.cpp")
+    setup = _text("setup.py")
+    assert "0x000100 == v0.1.0" in header
+    assert "return 0x000100;" in kernel
+    assert 'm.def("kernel_version", &spatialrt_hip_kernel_version' in adapter
+    assert 'version="0.1.0"' in setup
+
+
 def test_qualification_instrumentation_is_opt_in() -> None:
     setup = _text("setup.py")
     adapter = _text("csrc/torch_adapter.cpp")

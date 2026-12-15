@@ -6,8 +6,11 @@ from __future__ import annotations
 
 import gc
 import importlib
+import json
 import math
 import os
+import shutil
+import sys
 from pathlib import Path
 
 import pytest
@@ -15,6 +18,7 @@ import torch
 from rocm_hip_fixture import make_fixture, make_workspaces
 
 from rocm_hip import SplitSpaceHipSensor, ensure_spatialrt_hip_lib
+from rocm_hip import backend as hip_backend
 from spatialrt.ops.splitspace import SplitSpaceSensor, _CameraDataCompat
 
 os.environ["SPATIALRT_HIP_QUALIFICATION"] = "1"
@@ -26,12 +30,31 @@ pytestmark = pytest.mark.skipif(torch.version.hip is None, reason="requires PyTo
 def _load_extension():
     if torch.version.hip is not None:
         root = Path(__file__).resolve().parents[1] / "rocm_hip"
+        os.environ["CMAKE_HIP_ARCHITECTURES"] = "gfx90a"
+        os.environ["PYTORCH_ROCM_ARCH"] = "gfx90a"
+        for directory in (root / "build", root / "_lib", root / "_include"):
+            shutil.rmtree(directory, ignore_errors=True)
         for extension in root.glob("_C*.so"):
             extension.unlink()
-        for adapter_object in (root / "build").glob("**/torch_adapter.o"):
-            adapter_object.unlink()
-        ensure_spatialrt_hip_lib()
-        importlib.import_module("rocm_hip._C")
+        (root / hip_backend._STAMP_NAME).unlink(missing_ok=True)
+        sys.modules.pop("rocm_hip._C", None)
+
+        library = ensure_spatialrt_hip_lib()
+        extension = next(root.glob("_C*.so"))
+        stamp_path = root / hip_backend._STAMP_NAME
+        stamp = json.loads(stamp_path.read_text(encoding="utf-8"))
+        assert stamp == hip_backend._build_fingerprint(root, "gfx90a")
+        assert stamp["inputs"]["architecture"]["effective"] == "gfx90a"
+        assert stamp["inputs"]["build_options"]["SPATIALRT_HIP_QUALIFICATION"] == "1"
+        mtimes = {
+            path: path.stat().st_mtime_ns
+            for path in (library, root / "_include" / "splitspace_kernels_hip.h", extension, stamp_path)
+        }
+
+        assert ensure_spatialrt_hip_lib() == library
+        assert {path: path.stat().st_mtime_ns for path in mtimes} == mtimes
+        module = importlib.import_module("rocm_hip._C")
+        assert module.kernel_version() == 0x000100
 
 
 def render_out(args, h, w, workspaces, *, cams_per_world=1):

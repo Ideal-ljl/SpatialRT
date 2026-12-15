@@ -740,7 +740,7 @@ __global__ void k_raster_lightfield_tiles(
 }
 
 SPATIALRT_API int spatialrt_hip_kernel_version() {
-    return 0x000110;
+    return 0x000100;
 }
 namespace {
 bool spatialrt_checked_mul(size_t a, size_t b, size_t* out) {

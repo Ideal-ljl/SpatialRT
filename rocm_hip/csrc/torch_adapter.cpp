@@ -313,6 +313,8 @@ TORCH_LIBRARY_IMPL(spatialrt_hip, CUDA, m) {
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("kernel_version", &spatialrt_hip_kernel_version,
+          "Return packed SpatialRT HIP kernel version.");
 #if defined(SPATIALRT_QUALIFICATION_INSTRUMENTATION)
     m.def("_qualification_stage_counts", [] {
         pybind11::dict counts;

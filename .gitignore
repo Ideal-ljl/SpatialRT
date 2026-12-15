@@ -46,6 +46,7 @@ spatialrt/_csrc/
 spatialrt/_bin/
 rocm_hip/_include/
 rocm_hip/_lib/
+rocm_hip/.build-fingerprint.json*
 
 # Testing & tooling
 .pytest_cache/
