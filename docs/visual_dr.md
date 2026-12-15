@@ -1,3 +1,8 @@
+<!--
+Copyright 2026 The SpatialRT Team. All Rights Reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+
 # Visual Domain Randomization (`VisualDRCfg`) for Pixel-E2E Sim-to-Real
 
 SpatialRT provides a GPU-vectorized **Visual Domain Randomization (`VisualDRCfg`)** subsystem designed for pixel-to-action end-to-end (`pixel-e2e`) RL, visuomotor imitation learning, and VLA post-training while preserving $O(1)$ static scene memory.

@@ -1,3 +1,6 @@
+# Copyright 2026 The SpatialRT Team. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 cmake_minimum_required(VERSION 3.18)
 
 # Default to NVIDIA Ampere (A100/A800/3090), Ada Lovelace (4090/L40S), and Hopper (H100/H800/H20)

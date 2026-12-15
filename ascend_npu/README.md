@@ -1,3 +1,8 @@
+<!--
+Copyright 2026 The SpatialRT Team. All Rights Reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+
 # SpatialRT on Huawei Ascend NPUs (`ascend_npu/`)
 
 > **Standalone Pure-AscendC (`dav-c220-vec`) SplitSpace Operator for Huawei Ascend 910B / 910C**  

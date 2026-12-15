@@ -1,3 +1,8 @@
+<!--
+Copyright 2026 The SpatialRT Team. All Rights Reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+
 # Quickstart
 
 This guide renders your first batch of RGB-D frames with SpatialRT. It needs one NVIDIA GPU (`sm_80` or newer), PyTorch with CUDA, and the CUDA toolkit (`nvcc`). No scene files, no display server and no graphics drivers beyond CUDA.

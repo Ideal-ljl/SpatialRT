@@ -1,3 +1,8 @@
+<!--
+Copyright 2026 The SpatialRT Team. All Rights Reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+
 # Installation Guide
 
 SpatialRT is a pure-CUDA embodied visual & physical interaction engine (`csrc/splitspace_kernels.cu`). Unlike traditional graphics simulators (Omniverse RTX, Vulkan, OpenGL/EGL), **SpatialRT requires zero graphics drivers, zero X11/Wayland/EGL display servers, and zero hardware RT Cores**.

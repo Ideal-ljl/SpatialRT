@@ -1,3 +1,8 @@
+<!--
+Copyright 2026 The SpatialRT Team. All Rights Reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+
 # Architecture
 
 SpatialRT splits every frame into the part of the world that never moves and the part that does.

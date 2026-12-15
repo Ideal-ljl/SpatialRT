@@ -1,3 +1,5 @@
+# Copyright 2026 The SpatialRT Team. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
 include LICENSE NOTICE CITATION.cff README.md README_zh.md CMakeLists.txt
 graft csrc
 global-exclude *.so *.dll *.o *.obj __pycache__ *.py[cod]
