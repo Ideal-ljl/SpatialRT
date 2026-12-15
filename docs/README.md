@@ -17,7 +17,7 @@ SpatialRT renders photorealistic RGB-D for embodied AI without a graphics pipeli
 
 ## Design
 
-- [Architecture](architecture.md): how SplitSpace splits a frame, the four kernels, and the code layout
+- [Architecture](architecture.md): how SplitSpace splits a frame, the CUDA v4 kernels, and the code layout
 
 ## More
 

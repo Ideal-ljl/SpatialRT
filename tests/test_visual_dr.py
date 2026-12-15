@@ -381,7 +381,6 @@ class TestSpatialRTVisualDRGPU(unittest.TestCase):
 
     def test_v4_general_6dof_parity_nadir_and_gbuffer_multiview(self) -> None:
         """Verifies CUDA v4 general 6-DoF Mode B parity, nadir gimbal-lock immunity, and multi-view Mode A parity."""
-        import ctypes
         import math
 
         reg = self._build_tabletop_registry()

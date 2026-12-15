@@ -7,18 +7,35 @@ SpatialRT splits every frame into the part of the world that never moves and the
 
 There is no scene graph, no draw call and no graphics API: the whole frame is computed by the CUDA operator **SplitSpace**.
 
-## The SplitSpace operator
+## The SplitSpace operator (CUDA v4)
 
-Source: [`csrc/splitspace_kernels.cu`](../csrc/splitspace_kernels.cu) (ABI in [`csrc/splitspace_kernels.h`](../csrc/splitspace_kernels.h)). Each step runs four kernels:
+Source: [`csrc/splitspace_kernels.cu`](../csrc/splitspace_kernels.cu) (ABI in [`csrc/splitspace_kernels.h`](../csrc/splitspace_kernels.h), `spatialrt_cuda_kernel_version() == 0x000200`). Legacy v1–v3 entrypoints (`spatialrt_cuda_render_lightfield_batch` / `spatialrt_cuda_render_gbuffer_batch`) remain intact for backward compatibility and `spatialrt._C`.
+
+Each simulation step runs a fused pure-CUDA v4 pipeline with **flat 1D grids** (removing the `65,535` `gridDim.y` ceiling) and **L2-cache-aware world chunking** (`_compute_v4_scratch_plan` queries GPU L2 size and SM count to keep tile scratch L2-resident and cut peak scratch VRAM by up to `7×`):
 
 | Kernel | Grid × block | What it does |
 | :--- | :--- | :--- |
-| `k_build_cameras` | `(⌈N_cams/128⌉) × 128` | Builds the pinhole camera bases and maps multi-agent streams to their world (`world_idx = cam_idx / K`). |
-| `k_project_and_shade_verts` | `(⌈V/128⌉, N_cams) × 128` | Moves the link vertices by their batched SE(3) poses `[N_worlds, L, 7]` and shades them (hemisphere, key and fill light, ACES tone mapping). |
-| `k_bin_triangles` | `(⌈T/128⌉, N_cams) × 128` | Culls triangles outside the frustum or facing away and bins the rest into 16 × 16 screen tiles with `atomicAdd`. |
-| `k_raster_lightfield_tiles` | `(num_tile_groups, N_cams) × (16, 16)` | Picks the three best visible probes once per camera tile group, intersects the view rays with their depth in up to five fixed-point steps with exact stationary-point early exit, and z-buffers dynamic triangles (`SharedTri[32]` only in the dynamic specialization). Tile grouping adapts to camera count and resolution to preserve occupancy. |
+| `k_prepare_isaac_cameras` & `k_convert_rh_links` | `(⌈N_cams/128⌉) × 128` | Fused GPU state prep from simulator tensors (`ros`/`opengl`, strided `.expand()` views, 13-float Isaac Lab body states). Builds orthonormal camera bases directly from quaternions (zero `±90°` nadir gimbal lock) and applies episode-constant Visual DR extrinsics/intrinsics. |
+| `k_project_and_shade_verts_v4` | `(⌈N_cams·V/128⌉) × 128` | Transforms link vertices by batched SE(3) poses `[N_worlds, L, 7]` and shades them (hemisphere, key, fill light, ACES tone mapping, optional 3D material/lighting DR). |
+| `k_bin_triangles_v4<uint16_t\|int>` | `(⌈N_cams·T/128⌉) × 128` | Frustum/backface culls triangles and bins them into `16×16` screen tiles with dynamic `max_tile_tris` and compact `uint16_t` tile indices (`T ≤ 65,535`, automatic `int32` fallback). |
+| `k_raster_lightfield_tiles_v4<DYN, TT>` | `(num_tile_groups·N_cams) × (16, 16)` | Broadcasts `SpatialRTCam` via shared memory (`4 blocks/SM`), reads **L1D/L2-resident FP16 meter depth** (`2 B/texel`) with exact 4-corner `85 cm` discontinuity gating, performs coarse-NN → fine-bilinear fixed-point tracing with warp early exit and LOS-verified adaptive probe-2 skip, samples RGB via `RGBA8` **2D-layered hardware texture** (`tex2DLayered`, zero cross-face seam bleed; Pitch2D fallback for `P > 341`), z-buffers pre-normalized `SharedTriV4` dynamic meshes (zero per-pixel divisions), and writes fused clamped FP16 RGB-D via 64-bit `__stcs` streaming stores. |
+| `k_raster_gbuffer_v4<DYN, TT>` & `k_pack_gbuffer_bg_f16` | `(num_tiles·N_cams) × (16, 16)` | Mode-A G-buffer variant used by `GBufferSplitSpaceSensor`: coalesced FP16 RGB-D background packing, 64-bit `__ldg → __stcs` empty-tile fast path (`L < 12`), shared-memory 4-caster contact-shadow cache (`L >= 12`), and `SharedTriV4` dynamic foreground rasterization. |
+| `k_apply_sensor_dr` | `(num_tiles·N_cams) × (16, 16)` | Optional single-pass photometric + stereo/structured-light RGB-D degradation into decoupled `obs_rgbd`, using tile-shared `5×5` coarse patch-grid caching (`40×` less Box-Muller compute) and 64-bit `__stcs` stores. |
 
-`k_raster_tiles` is the G-buffer variant of the last kernel, used by `GBufferSplitSpaceSensor`. Light-field RGB sampling uses a shared CUDA RGBA8 texture with hardware bilinear filtering when the capsule layout is supported; depth remains manually filtered with the discontinuity gate, and unsupported layouts use the original global-memory RGB sampler.
+### Reference RTX 4090 throughput (strictly general workloads, CUDA v4 vs pre-v4 `main`)
+
+Measured in isolated subprocesses on a single idle 24 GB NVIDIA RTX 4090 (CUDA 12.8, PyTorch 2.10) with arbitrary moving 6-DoF cameras in Mode B and multi-view G-buffers in Mode A:
+
+| Workload | Pre-v4 `main` | **CUDA v4** | Speedup | Peak VRAM (`main` → **v4**) |
+| :--- | ---: | ---: | :---: | :---: |
+| Mode B 6-DoF Static (`80×80`, `65,535` worlds) | `1,060K FPS` | **`2,792K FPS`** | **`2.63×`** | `4.94` → **`3.32 GB`** |
+| Mode B 6-DoF + 12-Link (`128×128`, `1,024`w, Isaac API) | `452K FPS` | **`850K FPS`** | **`1.88×`** | `1.32` → **`0.31 GB`** (`4.2×`) |
+| Mode B 6-DoF + 12-Link (`128×128`, `8,192`w, Isaac API) | `545K FPS` | **`929K FPS`** | **`1.70×`** | `9.91` → **`1.41 GB`** (`7.0×`) |
+| Mode B 6-DoF + 12-Link (`128×128`, `131,072`w, Isaac API) | OOM | **`930K FPS`** | **Fits 24 GB** | OOM → **`16.83 GB`** |
+| Mode B 6-DoF + 12-Link (`320×240`, `4,096`w, Isaac API) | `135K FPS` | **`247K FPS`** | **`1.83×`** | `13.10` → **`3.60 GB`** (`3.6×`) |
+| Mode B Multi-Agent Rig `K=4` (`128×128`, `8,192` cams) | `602K FPS` | **`1,045K FPS`** | **`1.74×`** | `9.91` → **`1.41 GB`** (`7.0×`) |
+| Mode B Tabletop + Arm + Full Visual DR (`128×128`, `8,192`w) | `402K FPS` | **`577K FPS`** | **`1.43×`** | `11.44` → **`2.95 GB`** (`3.9×`) |
+| Mode A GBuffer `B=4` + 12-Link Shadow (`128×128`, `32,768`w) | `2,046K FPS` | **`2,888K FPS`** | **`1.41×`** | `14.39` → **`4.45 GB`** (`3.2×`) |
 
 ## Code layout
 

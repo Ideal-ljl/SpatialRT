@@ -10,7 +10,7 @@ SpatialRT provides a GPU-vectorized **Visual Domain Randomization (`VisualDRCfg`
 ## Architecture & Design Guarantees
 
 1. **Zero-Overhead Default Fast Path (`enabled=False`)**:
-   When `visual_dr=None` (or `VisualDRCfg(enabled=False)`), `SplitSpaceSensor` and `GBufferSplitSpaceSensor` invoke the original unrandomized C ABI entrypoints (`spatialrt_cuda_render_lightfield_batch` / `spatialrt_cuda_render_gbuffer_batch`) with **0 extra VRAM** and **bit-for-bit identical FP16 outputs**.
+   When `visual_dr=None` (or `VisualDRCfg(enabled=False)`), `SplitSpaceSensor` and `GBufferSplitSpaceSensor` invoke the unrandomized CUDA v4 fast path (`spatialrt_cuda_render_lightfield_v4_batch` / `spatialrt_cuda_render_gbuffer_v4_batch` with `NULL` DR tables and zero sensor post-pass launches) with **0 extra DR VRAM** and **bit-for-bit identical FP16 outputs**.
 2. **Episode-Constant 3D Geometric & Material DR (`reset(env_ids)`)**:
    - **Per-Camera Mounting Extrinsics & Intrinsics (Mode B 360° LightField)**: Episode-constant camera mounting position/orientation jitter (`extrinsics_pos_jitter_m`, `extrinsics_rpy_jitter_deg`), horizontal `FOV` jitter (`fov_jitter_deg`), and principal-point jitter (`principal_point_jitter_px`), synchronized across dynamic triangle projection, spherical light-field ray generation, and procedural tabletop back-projection. Active camera intrinsics are exposed via `sensor.data.focal_px`, `sensor.data.principal_point_px`, `sensor.data.fov_deg`, and `sensor.data.intrinsic_matrices` (`[N_cams, 3, 3]`).
    - **Mode A Guard**: `GBufferSplitSpaceSensor` locks camera extrinsics/intrinsics to the pre-rendered 2D G-buffer viewpoint so foreground links never drift relative to the static background.
@@ -86,6 +86,7 @@ When benchmarking raw camera rendering in isolation without neural network train
 - **3D Geometric & Material DR Only (`P0`)**: **`~1%` drop** on A800 (`-0.67%` on `11-Link 128×128 @ N=8,192` at `192.8K FPS`; `-1.33%` on `Static 80×80 @ N=65,535` at `637.3K FPS`), adding `< 5 MiB` parameter tables.
 - **3D DR + Fast Single-Pass Photometric DR (`P0 + photo`, no `3×3` blur)**: **`~9%–11%` drop** on A800 (`-8.77%` dynamic at `177.1K FPS`; `-11.28%` static at `573.0K FPS`), allocating a dedicated `[N_cams, H, W, 4]` FP16 observation buffer so `clean_rgbd` stays untouched.
 - **Full 3D + Dual-Buffer Photometric + `3×3` Blur & Stereo Depth Dropout (`P0 + P1`)**: **`~17%–21%` isolated render drop** on A800 (`-16.72%` on `11-Link 128×128 @ N=8,192`, still sustaining **`161.7K FPS`**; `-20.90%` on `Static 80×80 @ N=65,535`, sustaining **`510.9K FPS`**; `~-22%–24%` on `RTX 4060 Laptop`).
+- **CUDA v4 Acceleration (RTX 4090, Tabletop + Arm `128×128 @ N=8,192`)**: Tile-shared `5×5` patch-grid caching and flat 1D scheduling in `k_apply_sensor_dr` alongside the CUDA v4 core kernels accelerate full Visual DR rendering from `402.3K` to **`576.8K FPS` (`1.43×`)** while reducing peak VRAM from `11.44 GB` to **`2.95 GB` (`3.9×`)** (`0.0000 mm` depth diff / `1e-6` RGB MAE vs pre-v4), and 3D-only DR runs at **`839.4K FPS`** (matching DR-off `837.9K FPS`).
 
 ### 3. Capability Boundaries & API Notes
 
