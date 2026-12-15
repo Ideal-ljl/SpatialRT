@@ -30,7 +30,9 @@ if TYPE_CHECKING:
         load_urdf_dynamic_links,
     )
     from .baker.ue5_baker import bake_capsule_from_ue5, capture_ue5_cubemap_probes
-    from .ops.compiler import ensure_spatialrt_cuda_lib, get_runtime_diagnostics
+    from .ops.compiler import ensure_spatialrt_cuda_lib, ensure_spatialrt_metal_lib, get_runtime_diagnostics
+    from .ops.color import linear_to_srgb as linear_to_srgb, srgb_to_linear as srgb_to_linear
+    from .ops.metal import MetalGBufferSplitSpaceSensor, MetalSplitSpaceSensor
     from .ops.esdf import ESDFCollider
     from .ops.splitspace import (
         DynamicMeshRegistry,
@@ -47,12 +49,17 @@ if TYPE_CHECKING:
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # Core CUDA operators & ESDF
     "ensure_spatialrt_cuda_lib": (".ops.compiler", "ensure_spatialrt_cuda_lib"),
+    "ensure_spatialrt_metal_lib": (".ops.compiler", "ensure_spatialrt_metal_lib"),
     "get_runtime_diagnostics": (".ops.compiler", "get_runtime_diagnostics"),
     "ESDFCollider": (".ops.esdf", "ESDFCollider"),
     "DynamicMeshRegistry": (".ops.splitspace", "DynamicMeshRegistry"),
+    "srgb_to_linear": (".ops.color", "srgb_to_linear"),
+    "linear_to_srgb": (".ops.color", "linear_to_srgb"),
     "SplitSpaceCameraCfg": (".ops.splitspace", "SplitSpaceCameraCfg"),
     "SplitSpaceSensor": (".ops.splitspace", "SplitSpaceSensor"),
     "GBufferSplitSpaceSensor": (".ops.splitspace", "GBufferSplitSpaceSensor"),
+    "MetalSplitSpaceSensor": (".ops.metal", "MetalSplitSpaceSensor"),
+    "MetalGBufferSplitSpaceSensor": (".ops.metal", "MetalGBufferSplitSpaceSensor"),
     "RoboLabCameraCfg": (".ops.splitspace", "RoboLabCameraCfg"),
     "RoboLabCudaCamera": (".ops.splitspace", "RoboLabCudaCamera"),
     "VisualDRCfg": (".ops.visual_dr", "VisualDRCfg"),

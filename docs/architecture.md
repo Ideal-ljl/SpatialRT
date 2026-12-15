@@ -22,10 +22,23 @@ Each simulation step runs a fused pure-CUDA v4 pipeline with **flat 1D grids** (
 | :--- | :--- | :--- |
 | `k_prepare_isaac_cameras` & `k_convert_rh_links` | `(⌈N_cams/128⌉) × 128` | Fused GPU state prep from simulator tensors (`ros`/`opengl`, strided `.expand()` views, 13-float Isaac Lab body states). Builds orthonormal camera bases directly from quaternions (zero `±90°` nadir gimbal lock) and applies episode-constant Visual DR extrinsics/intrinsics. |
 | `k_project_and_shade_verts_v4` | `(⌈N_cams·V/128⌉) × 128` | Transforms link vertices by batched SE(3) poses `[N_worlds, L, 7]` and shades them (hemisphere, key, fill light, ACES tone mapping, optional 3D material/lighting DR). |
-| `k_bin_triangles_v4<uint16_t\|int>` | `(⌈N_cams·T/128⌉) × 128` | Frustum/backface culls triangles and bins them into `16×16` screen tiles with dynamic `max_tile_tris` and compact `uint16_t` tile indices (`T ≤ 65,535`, automatic `int32` fallback). |
-| `k_raster_lightfield_tiles_v4<DYN, TT>` | `(num_tile_groups·N_cams) × (16, 16)` | Broadcasts `SpatialRTCam` via shared memory (`4 blocks/SM`), reads **L1D/L2-resident FP16 meter depth** (`2 B/texel`) with exact 4-corner `85 cm` discontinuity gating, performs coarse-NN → fine-bilinear fixed-point tracing with warp early exit and LOS-verified adaptive probe-2 skip, samples RGB via `RGBA8` **2D-layered hardware texture** (`tex2DLayered`, zero cross-face seam bleed; Pitch2D fallback for `P > 341`), z-buffers pre-normalized `SharedTriV4` dynamic meshes (zero per-pixel divisions), and writes fused clamped FP16 RGB-D via 64-bit `__stcs` streaming stores. |
+| `k_bin_triangles_v4<uint16_t\|int>` | `(⌈N_cams·T/128⌉) × 128` | Clips triangles against the 1.2 cm near plane, rejects degenerate/offscreen pieces, and bins them into `16×16` screen tiles with dynamic `max_tile_tris` and compact `uint16_t` tile indices (`T ≤ 32,768`, automatic `int32` fallback; entries encode `triangle_id * 2 + piece`). |
+| `k_raster_lightfield_tiles_v4<DYN, TT>` | `(num_tile_groups·N_cams) × (16, 16)` | Broadcasts `SpatialRTCam` via shared memory (`4 blocks/SM`), reads **L1D/L2-resident FP16 meter depth** (`2 B/texel`) with exact 4-corner `85 cm` discontinuity gating, performs coarse-NN → fine-bilinear fixed-point tracing with warp early exit and LOS-verified adaptive probe-2 skip, samples RGB via `RGBA8` **2D-layered hardware texture** (`tex2DLayered`, zero cross-face seam bleed; Pitch2D fallback for `P > 341`), z-buffers pre-normalized `SharedTriV4` dynamic meshes (one reciprocal for the winning dynamic surface), and writes fused clamped FP16 RGB-D via 64-bit `__stcs` streaming stores. |
 | `k_raster_gbuffer_v4<DYN, TT>` & `k_pack_gbuffer_bg_f16` | `(num_tiles·N_cams) × (16, 16)` | Mode-A G-buffer variant used by `GBufferSplitSpaceSensor`: coalesced FP16 RGB-D background packing, 64-bit `__ldg → __stcs` empty-tile fast path (`L < 12`), shared-memory 4-caster contact-shadow cache (`L >= 12`), and `SharedTriV4` dynamic foreground rasterization. |
 | `k_apply_sensor_dr` | `(num_tiles·N_cams) × (16, 16)` | Optional single-pass photometric + stereo/structured-light RGB-D degradation into decoupled `obs_rgbd`, using tile-shared `5×5` coarse patch-grid caching (`40×` less Box-Muller compute) and 64-bit `__stcs` stores. |
+
+Near clipping can produce two pieces per input triangle. Tile capacities account
+for both pieces, up to the existing per-tile limit; clipping does not eliminate
+that limit. `SharedTriV4` interpolates `RGB/z` and `1/z`, then recovers surface
+RGB using the winning depth. CUDA v4, legacy CUDA and Metal use the same sRGB
+transfer and lighting directions.
+
+Dynamic depth ties within roughly two parts per million prefer the lower encoded
+triangle ID. This makes coincident-surface color selection stable within FP32
+roundoff; background occlusion remains strict. This is a numerical tie policy,
+not a physical material-blending rule or a solution to tile overflow. Metal
+keeps its CPU pose conversion and native rendering entrypoint separate from the
+CUDA v4 simulator-state preparation kernels.
 
 ### Reference RTX 4090 throughput (strictly general workloads, CUDA v4 vs pre-v4 `main`)
 

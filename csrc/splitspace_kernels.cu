@@ -23,6 +23,59 @@
 #include <stdint.h>
 #include <math.h>
 
+static constexpr float NEAR_CLIP_CM = 1.2f;
+
+// Resolve coplanar dynamic surfaces by stable primitive ID within FP32 roundoff.
+// Background occlusion stays strict; the relative tolerance is about 2 ppm.
+template <bool InverseDepth = false>
+__device__ __forceinline__ bool prefer_dynamic_depth(float value, float best, int entry, int best_entry, float background) {
+    if (InverseDepth ? (value <= background) : (value >= background)) return false;
+    float delta = InverseDepth ? (value - best) : (best - value);
+    if (best_entry < 0) return delta > 0.0f;
+    float tolerance = 1.9073486328125e-6f * fmaxf(fabsf(value), fabsf(best));
+    return delta > tolerance || (fabsf(delta) <= tolerance && entry < best_entry);
+}
+
+__device__ __forceinline__ SpatialRTProjVert near_intersection(SpatialRTProjVert a, SpatialRTProjVert b) {
+    // Canonical edge order makes adjacent triangles compute the same intersection.
+    if (a.z_cm > b.z_cm) { SpatialRTProjVert tmp = a; a = b; b = tmp; }
+    if (b.z_cm == NEAR_CLIP_CM) return b;
+    float t = (NEAR_CLIP_CM - a.z_cm) / (b.z_cm - a.z_cm);
+    float bx = b.sx * b.z_cm, by = b.sy * b.z_cm;
+    SpatialRTProjVert v;
+    v.z_cm = NEAR_CLIP_CM;
+    v.inv_z = 1.0f / NEAR_CLIP_CM;
+    v.sx = (a.sx + t * (bx - a.sx)) * v.inv_z;
+    v.sy = (a.sy + t * (by - a.sy)) * v.inv_z;
+    v.r = a.r + t * (b.r - a.r);
+    v.g = a.g + t * (b.g - a.g);
+    v.b = a.b + t * (b.b - a.b);
+    v.pad = (a.pad < -1.5f && b.pad < -1.5f) ? -2.0f : 0.0f;
+    return v;
+}
+
+__device__ __forceinline__ int clip_near_triangle(
+    SpatialRTProjVert a, SpatialRTProjVert b, SpatialRTProjVert c, SpatialRTProjVert* polygon) {
+    if (a.z_cm >= NEAR_CLIP_CM && b.z_cm >= NEAR_CLIP_CM && c.z_cm >= NEAR_CLIP_CM) {
+        polygon[0] = a; polygon[1] = b; polygon[2] = c;
+        return 3;
+    }
+    SpatialRTProjVert input[3] = {a, b, c};
+    SpatialRTProjVert previous = c;
+    bool was_inside = previous.z_cm >= NEAR_CLIP_CM;
+    int count = 0;
+    #pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        SpatialRTProjVert current = input[i];
+        bool inside = current.z_cm >= NEAR_CLIP_CM;
+        if (inside != was_inside) polygon[count++] = near_intersection(previous, current);
+        if (inside) polygon[count++] = current;
+        previous = current;
+        was_inside = inside;
+    }
+    return count;
+}
+
 __device__ __forceinline__ float3 f3_make(float x, float y, float z) {
     return make_float3(x, y, z);
 }
@@ -58,12 +111,17 @@ __device__ __forceinline__ float3 spatialrt_quat_rotate(float4 q, float3 v) {
     return f3_add(v, f3_add(f3_mul(tt, q.w), f3_cross(qv, tt)));
 }
 
+__device__ __forceinline__ float linear_to_srgb(float x) {
+    x = fminf(fmaxf(x, 0.0f), 1.0f);
+    return x <= 0.0031308f ? 12.92f * x : 1.055f * powf(x, 1.0f / 2.4f) - 0.055f;
+}
+
 __device__ __forceinline__ float aces_tonemap_srgb(float x, float exp_scale) {
     x = fmaxf(x * exp_scale, 0.0f);
     float num = x * (2.51f * x + 0.03f);
     float den = x * (2.43f * x + 0.59f) + 0.14f;
     float lin = fminf(fmaxf(num / den, 0.0f), 1.0f);
-    return powf(lin, 1.0f / 2.2f);
+    return linear_to_srgb(lin);
 }
 
 template <bool UseDR = false>
@@ -167,17 +225,17 @@ __global__ void k_project_and_shade_verts(
 
     SpatialRTProjVert pv;
     pv.z_cm = z_cm;
-    if (z_cm > 1.2f) {
+    float cx = UseDR ? cam.cx : (0.5f * float(W));
+    float cy = UseDR ? cam.cy : (0.5f * float(H));
+    if (z_cm >= NEAR_CLIP_CM) {
         float inv_z = 1.0f / z_cm;
         pv.inv_z = inv_z;
-        float cx = UseDR ? cam.cx : (0.5f * float(W));
-        float cy = UseDR ? cam.cy : (0.5f * float(H));
         pv.sx = cx + cam.focal * f3_dot(rel, right) * inv_z;
         pv.sy = cy - cam.focal * f3_dot(rel, up) * inv_z;
     } else {
         pv.inv_z = 0.0f;
-        pv.sx = -1e5f;
-        pv.sy = -1e5f;
+        pv.sx = cx * z_cm + cam.focal * f3_dot(rel, right);
+        pv.sy = cy * z_cm - cam.focal * f3_dot(rel, up);
     }
 
     // View-consistent double-sided normal + Lumen-calibrated hemisphere/key/fill PBR shading
@@ -210,6 +268,8 @@ __global__ void k_project_and_shade_verts(
             );
             if (rough >= 0.0f) {
                 rough = fminf(fmaxf(mw, 0.03f), 0.98f);
+            } else {
+                base_c = make_float3(linear_to_srgb(base_c.x), linear_to_srgb(base_c.y), linear_to_srgb(base_c.z));
             }
         } else {
             base_c = make_float3(
@@ -292,36 +352,36 @@ __global__ void k_bin_triangles(
     int i1 = tris[tid * 3 + 1];
     int i2 = tris[tid * 3 + 2];
 
-    SpatialRTProjVert v0 = pv[i0];
-    SpatialRTProjVert v1 = pv[i1];
-    SpatialRTProjVert v2 = pv[i2];
+    SpatialRTProjVert polygon[4];
+    int count = clip_near_triangle(pv[i0], pv[i1], pv[i2], polygon);
+    for (int piece = 0; piece < count - 2; ++piece) {
+        SpatialRTProjVert v0 = polygon[0], v1 = polygon[piece + 1], v2 = polygon[piece + 2];
+        float area = (v1.sx - v0.sx) * (v2.sy - v0.sy) - (v1.sy - v0.sy) * (v2.sx - v0.sx);
+        if (fabsf(area) < 1e-4f) continue;
 
-    if (v0.z_cm <= 1.2f || v1.z_cm <= 1.2f || v2.z_cm <= 1.2f) return;
+        float min_x = fminf(v0.sx, fminf(v1.sx, v2.sx));
+        float max_x = fmaxf(v0.sx, fmaxf(v1.sx, v2.sx));
+        float min_y = fminf(v0.sy, fminf(v1.sy, v2.sy));
+        float max_y = fmaxf(v0.sy, fmaxf(v1.sy, v2.sy));
 
-    float area = (v1.sx - v0.sx) * (v2.sy - v0.sy) - (v1.sy - v0.sy) * (v2.sx - v0.sx);
-    if (fabsf(area) < 1e-4f) return;
+        if (max_x < 0.0f || min_x >= float(W) || max_y < 0.0f || min_y >= float(H)) continue;
 
-    float min_x = fminf(v0.sx, fminf(v1.sx, v2.sx));
-    float max_x = fmaxf(v0.sx, fmaxf(v1.sx, v2.sx));
-    float min_y = fminf(v0.sy, fminf(v1.sy, v2.sy));
-    float max_y = fmaxf(v0.sy, fmaxf(v1.sy, v2.sy));
+        int tx0 = int(floorf(fmaxf(0.0f, min_x))) / SPATIALRT_TILE_SZ;
+        int tx1 = int(floorf(fminf(float(W - 1), max_x))) / SPATIALRT_TILE_SZ;
+        int ty0 = int(floorf(fmaxf(0.0f, min_y))) / SPATIALRT_TILE_SZ;
+        int ty1 = int(floorf(fminf(float(H - 1), max_y))) / SPATIALRT_TILE_SZ;
 
-    if (max_x < 0.0f || min_x >= float(W) || max_y < 0.0f || min_y >= float(H)) return;
+        int num_tiles = tiles_x * tiles_y;
+        size_t env_tile_base = size_t(cam_i) * num_tiles;
 
-    int tx0 = max(0, int(floorf(min_x)) / SPATIALRT_TILE_SZ);
-    int tx1 = min(tiles_x - 1, int(floorf(max_x)) / SPATIALRT_TILE_SZ);
-    int ty0 = max(0, int(floorf(min_y)) / SPATIALRT_TILE_SZ);
-    int ty1 = min(tiles_y - 1, int(floorf(max_y)) / SPATIALRT_TILE_SZ);
-
-    int num_tiles = tiles_x * tiles_y;
-    size_t env_tile_base = size_t(cam_i) * num_tiles;
-
-    for (int ty = ty0; ty <= ty1; ++ty) {
-        for (int tx = tx0; tx <= tx1; ++tx) {
-            size_t flat_tile = env_tile_base + ty * tiles_x + tx;
-            int slot = atomicAdd(&tile_counts[flat_tile], 1);
-            if (slot < SPATIALRT_MAX_TILE_TRIS) {
-                tile_lists[flat_tile * SPATIALRT_MAX_TILE_TRIS + slot] = tid;
+        for (int ty = ty0; ty <= ty1; ++ty) {
+            for (int tx = tx0; tx <= tx1; ++tx) {
+                size_t flat_tile = env_tile_base + ty * tiles_x + tx;
+                int slot = atomicAdd(&tile_counts[flat_tile], 1);
+                if (slot < SPATIALRT_MAX_TILE_TRIS) {
+                    // Low bit selects the second triangle of a clipped quad.
+                    tile_lists[flat_tile * SPATIALRT_MAX_TILE_TRIS + slot] = tid * 2 + piece;
+                }
             }
         }
     }
@@ -333,6 +393,7 @@ struct SharedTri {
     float x2, y2, z2, r2, g2, b2;
     float inv_area;
     float mat;
+    int entry;
 };
 
 __device__ __forceinline__ float hash2d_oak(float x, float y) {
@@ -508,6 +569,7 @@ __global__ void k_raster_tiles(
     float best_r = 0.0f, best_g = 0.0f, best_b = 0.0f;
     float best_z = 1e9f;
     float best_mat = 0.0f;
+    int best_entry = -1;
 
     if (valid_px) {
         best_r = float(bg_rgb[bg_px_off * 3 + 0]) * (1.0f / 255.0f);
@@ -550,6 +612,7 @@ __global__ void k_raster_tiles(
         }
     }
 
+    const float background_z = best_z;
     int num_tiles = tiles_x * tiles_y;
     size_t flat_tile = size_t(cam_i) * num_tiles + tile_idx;
     int count = min(tile_counts[flat_tile], SPATIALRT_MAX_TILE_TRIS);
@@ -561,10 +624,17 @@ __global__ void k_raster_tiles(
     for (int base = 0; base < count; base += 32) {
         int chunk = min(32, count - base);
         if (lin_tid < chunk) {
-            int tri_id = tile_lists[flat_tile * SPATIALRT_MAX_TILE_TRIS + base + lin_tid];
+            int entry = tile_lists[flat_tile * SPATIALRT_MAX_TILE_TRIS + base + lin_tid];
+            int tri_id = entry >> 1;
             SpatialRTProjVert a = pv[tris[tri_id * 3 + 0]];
             SpatialRTProjVert b = pv[tris[tri_id * 3 + 1]];
             SpatialRTProjVert c = pv[tris[tri_id * 3 + 2]];
+            if (a.z_cm < NEAR_CLIP_CM || b.z_cm < NEAR_CLIP_CM || c.z_cm < NEAR_CLIP_CM) {
+                SpatialRTProjVert polygon[4];
+                clip_near_triangle(a, b, c, polygon);
+                int piece = entry & 1;
+                a = polygon[0]; b = polygon[piece + 1]; c = polygon[piece + 2];
+            }
             float area = (b.sx - a.sx) * (c.sy - a.sy) - (b.sy - a.sy) * (c.sx - a.sx);
             SharedTri st;
             if (area < 0.0f) {
@@ -576,6 +646,7 @@ __global__ void k_raster_tiles(
             st.x2 = c.sx; st.y2 = c.sy; st.z2 = c.inv_z; st.r2 = c.r; st.g2 = c.g; st.b2 = c.b;
             st.inv_area = (area > 1e-6f) ? (1.0f / area) : 0.0f;
             st.mat = (a.pad < -1.5f && b.pad < -1.5f && c.pad < -1.5f) ? -2.0f : 0.0f;
+            st.entry = entry;
             s_tris[lin_tid] = st;
         }
         __syncthreads();
@@ -595,11 +666,17 @@ __global__ void k_raster_tiles(
                     float iz = w0 * t.z0 + w1 * t.z1 + w2 * t.z2;
                     if (iz > 1e-6f) {
                         float z_cm = 1.0f / iz;
-                        if (z_cm < best_z) {
+                        if (prefer_dynamic_depth(z_cm, best_z, t.entry, best_entry, background_z)) {
                             best_z = z_cm;
-                            best_r = w0 * t.r0 + w1 * t.r1 + w2 * t.r2;
-                            best_g = w0 * t.g0 + w1 * t.g1 + w2 * t.g2;
-                            best_b = w0 * t.b0 + w1 * t.b1 + w2 * t.b2;
+                            best_entry = t.entry;
+                            // Vertex attributes vary on the surface, not affinely on screen.
+                            // Use the same reciprocal-depth correction as the depth buffer.
+                            const float u0 = w0 * t.z0 * z_cm;
+                            const float u1 = w1 * t.z1 * z_cm;
+                            const float u2 = w2 * t.z2 * z_cm;
+                            best_r = u0 * t.r0 + u1 * t.r1 + u2 * t.r2;
+                            best_g = u0 * t.g0 + u1 * t.g1 + u2 * t.g2;
+                            best_b = u0 * t.b0 + u1 * t.b1 + u2 * t.b2;
                             best_mat = t.mat;
                         }
                     }
@@ -945,6 +1022,7 @@ __global__ void k_raster_lightfield_tiles(
         float best_r = 0.0f, best_g = 0.0f, best_b = 0.0f;
         float best_z = 1e9f;
         float best_mat = 0.0f;
+        int best_entry = -1;
 
         if (valid_px) {
             float cx = UseDR ? cam.cx : (0.5f * float(W));
@@ -1019,6 +1097,7 @@ __global__ void k_raster_lightfield_tiles(
         }
 
         if (HAS_DYNAMIC) {
+            const float background_z = best_z;
             int num_tiles = tiles_x * tiles_y;
             size_t flat_tile = size_t(cam_i) * num_tiles + tile_idx;
             int count = min(tile_counts[flat_tile], SPATIALRT_MAX_TILE_TRIS);
@@ -1030,10 +1109,17 @@ __global__ void k_raster_lightfield_tiles(
             for (int base = 0; base < count; base += 32) {
                 int chunk = min(32, count - base);
                 if (lin_tid < chunk) {
-                    int tri_id = tile_lists[flat_tile * SPATIALRT_MAX_TILE_TRIS + base + lin_tid];
+                    int entry = tile_lists[flat_tile * SPATIALRT_MAX_TILE_TRIS + base + lin_tid];
+                    int tri_id = entry >> 1;
                     SpatialRTProjVert a = pv[tris[tri_id * 3 + 0]];
                     SpatialRTProjVert b = pv[tris[tri_id * 3 + 1]];
                     SpatialRTProjVert c = pv[tris[tri_id * 3 + 2]];
+                    if (a.z_cm < NEAR_CLIP_CM || b.z_cm < NEAR_CLIP_CM || c.z_cm < NEAR_CLIP_CM) {
+                        SpatialRTProjVert polygon[4];
+                        clip_near_triangle(a, b, c, polygon);
+                        int piece = entry & 1;
+                        a = polygon[0]; b = polygon[piece + 1]; c = polygon[piece + 2];
+                    }
                     float area = (b.sx - a.sx) * (c.sy - a.sy) - (b.sy - a.sy) * (c.sx - a.sx);
                     SharedTri st;
                     if (area < 0.0f) {
@@ -1045,6 +1131,7 @@ __global__ void k_raster_lightfield_tiles(
                     st.x2 = c.sx; st.y2 = c.sy; st.z2 = c.inv_z; st.r2 = c.r; st.g2 = c.g; st.b2 = c.b;
                     st.inv_area = (area > 1e-6f) ? (1.0f / area) : 0.0f;
                     st.mat = (a.pad < -1.5f && b.pad < -1.5f && c.pad < -1.5f) ? -2.0f : 0.0f;
+                    st.entry = entry;
                     s_tris[lin_tid] = st;
                 }
                 __syncthreads();
@@ -1064,11 +1151,15 @@ __global__ void k_raster_lightfield_tiles(
                             float iz = w0 * t.z0 + w1 * t.z1 + w2 * t.z2;
                             if (iz > 1e-6f) {
                                 float z_cm = 1.0f / iz;
-                                if (z_cm < best_z) {
+                                if (prefer_dynamic_depth(z_cm, best_z, t.entry, best_entry, background_z)) {
                                     best_z = z_cm;
-                                    best_r = w0 * t.r0 + w1 * t.r1 + w2 * t.r2;
-                                    best_g = w0 * t.g0 + w1 * t.g1 + w2 * t.g2;
-                                    best_b = w0 * t.b0 + w1 * t.b1 + w2 * t.b2;
+                                    best_entry = t.entry;
+                                    const float u0 = w0 * t.z0 * z_cm;
+                                    const float u1 = w1 * t.z1 * z_cm;
+                                    const float u2 = w2 * t.z2 * z_cm;
+                                    best_r = u0 * t.r0 + u1 * t.r1 + u2 * t.r2;
+                                    best_g = u0 * t.g0 + u1 * t.g1 + u2 * t.g2;
+                                    best_b = u0 * t.b0 + u1 * t.b1 + u2 * t.b2;
                                     best_mat = t.mat;
                                 }
                             }
@@ -2372,15 +2463,15 @@ __global__ void k_project_and_shade_verts_v4(
 
     SpatialRTProjVert pv;
     pv.z_cm = z_cm;
-    if (z_cm > 1.2f) {
+    if (z_cm >= NEAR_CLIP_CM) {
         float inv_z = 1.0f / z_cm;
         pv.inv_z = inv_z;
         pv.sx = cam.cx + cam.focal * f3_dot(rel, right) * inv_z;
         pv.sy = cam.cy - cam.focal * f3_dot(rel, up) * inv_z;
     } else {
         pv.inv_z = 0.0f;
-        pv.sx = -1e5f;
-        pv.sy = -1e5f;
+        pv.sx = cam.cx * z_cm + cam.focal * f3_dot(rel, right);
+        pv.sy = cam.cy * z_cm - cam.focal * f3_dot(rel, up);
     }
 
     float3 v_dir = f3_norm(f3_mul(rel, -1.0f));
@@ -2411,6 +2502,8 @@ __global__ void k_project_and_shade_verts_v4(
             );
             if (rough >= 0.0f) {
                 rough = fminf(fmaxf(mw, 0.03f), 0.98f);
+            } else {
+                base_c = make_float3(linear_to_srgb(base_c.x), linear_to_srgb(base_c.y), linear_to_srgb(base_c.z));
             }
         } else {
             base_c = make_float3(
@@ -2433,14 +2526,14 @@ __global__ void k_project_and_shade_verts_v4(
         return;
     }
 
-    float3 l_sun = make_float3(-0.4800984f, -0.3600738f, 0.8001640f);
+    float3 l_sun = f3_norm(make_float3(-0.48f, -0.36f, 0.80f));
     float exp_eff = exp_scale;
     if (UseDR && world_light_dr != nullptr) {
         const float* wl = world_light_dr + size_t(world_i) * 4;
         l_sun = f3_norm(make_float3(wl[0], wl[1], wl[2]));
         exp_eff = exp_scale * wl[3];
     }
-    float3 l_fill = make_float3(0.4205882f, 0.5507703f, 0.7210084f);
+    float3 l_fill = f3_norm(make_float3(0.42f, 0.55f, 0.72f));
 
     float ndl1 = fmaxf(f3_dot(wn, l_sun), 0.0f);
     float ndl2 = fmaxf(f3_dot(wn, l_fill), 0.0f);
@@ -2495,42 +2588,42 @@ __global__ void k_bin_triangles_v4(
     int i1 = tris[tid * 3 + 1];
     int i2 = tris[tid * 3 + 2];
 
-    SpatialRTProjVert v0 = pv[i0];
-    SpatialRTProjVert v1 = pv[i1];
-    SpatialRTProjVert v2 = pv[i2];
+    SpatialRTProjVert polygon[4];
+    int count = clip_near_triangle(pv[i0], pv[i1], pv[i2], polygon);
+    for (int piece = 0; piece < count - 2; ++piece) {
+        SpatialRTProjVert v0 = polygon[0], v1 = polygon[piece + 1], v2 = polygon[piece + 2];
+        float area = (v1.sx - v0.sx) * (v2.sy - v0.sy) - (v1.sy - v0.sy) * (v2.sx - v0.sx);
+        if (fabsf(area) < 1e-4f) continue;
 
-    if (v0.z_cm <= 1.2f || v1.z_cm <= 1.2f || v2.z_cm <= 1.2f) return;
+        float min_x = fminf(v0.sx, fminf(v1.sx, v2.sx));
+        float max_x = fmaxf(v0.sx, fmaxf(v1.sx, v2.sx));
+        float min_y = fminf(v0.sy, fminf(v1.sy, v2.sy));
+        float max_y = fmaxf(v0.sy, fmaxf(v1.sy, v2.sy));
 
-    float area = (v1.sx - v0.sx) * (v2.sy - v0.sy) - (v1.sy - v0.sy) * (v2.sx - v0.sx);
-    if (fabsf(area) < 1e-4f) return;
+        if (max_x < 0.0f || min_x >= float(W) || max_y < 0.0f || min_y >= float(H)) continue;
 
-    float min_x = fminf(v0.sx, fminf(v1.sx, v2.sx));
-    float max_x = fmaxf(v0.sx, fmaxf(v1.sx, v2.sx));
-    float min_y = fminf(v0.sy, fminf(v1.sy, v2.sy));
-    float max_y = fmaxf(v0.sy, fmaxf(v1.sy, v2.sy));
+        int tx0 = int(floorf(fmaxf(0.0f, min_x))) / SPATIALRT_TILE_SZ;
+        int tx1 = int(floorf(fminf(float(W - 1), max_x))) / SPATIALRT_TILE_SZ;
+        int ty0 = int(floorf(fmaxf(0.0f, min_y))) / SPATIALRT_TILE_SZ;
+        int ty1 = int(floorf(fminf(float(H - 1), max_y))) / SPATIALRT_TILE_SZ;
 
-    if (max_x < 0.0f || min_x >= float(W) || max_y < 0.0f || min_y >= float(H)) return;
+        int num_tiles = tiles_x * tiles_y;
+        size_t env_tile_base = size_t(cam_i) * num_tiles;
 
-    int tx0 = max(0, int(floorf(min_x)) / SPATIALRT_TILE_SZ);
-    int tx1 = min(tiles_x - 1, int(floorf(max_x)) / SPATIALRT_TILE_SZ);
-    int ty0 = max(0, int(floorf(min_y)) / SPATIALRT_TILE_SZ);
-    int ty1 = min(tiles_y - 1, int(floorf(max_y)) / SPATIALRT_TILE_SZ);
-
-    int num_tiles = tiles_x * tiles_y;
-    size_t env_tile_base = size_t(cam_i) * num_tiles;
-
-    for (int ty = ty0; ty <= ty1; ++ty) {
-        for (int tx = tx0; tx <= tx1; ++tx) {
-            size_t flat_tile = env_tile_base + size_t(ty) * tiles_x + tx;
-            int slot = atomicAdd(&tile_counts[flat_tile], 1);
-            if (slot < max_tile_tris) {
-                tile_lists[flat_tile * size_t(max_tile_tris) + slot] = TileIdxT(tid);
+        for (int ty = ty0; ty <= ty1; ++ty) {
+            for (int tx = tx0; tx <= tx1; ++tx) {
+                size_t flat_tile = env_tile_base + ty * tiles_x + tx;
+                int slot = atomicAdd(&tile_counts[flat_tile], 1);
+                if (slot < max_tile_tris) {
+                    // Low bit selects the second triangle of a clipped quad.
+                    tile_lists[flat_tile * size_t(max_tile_tris) + slot] = TileIdxT(tid * 2 + piece);
+                }
             }
         }
     }
 }
 
-// Pre-normalized triangle plane equations: 0 per-pixel divisions, early 1/z culling before RGB interpolation
+// Pre-normalized planes for 1/z and RGB/z; divide only for the winning surface.
 struct SharedTriV4 {
     float e0a, e0b, e0c;
     float e1a, e1b, e1c;
@@ -2539,6 +2632,7 @@ struct SharedTriV4 {
     float g2, dg0, dg1;
     float b2, db0, db1;
     float mat;
+    int entry;
 };
 
 __device__ __forceinline__ SharedTriV4 make_shared_tri_v4(
@@ -2567,17 +2661,17 @@ __device__ __forceinline__ SharedTriV4 make_shared_tri_v4(
         st.dz0 = a.inv_z - c.inv_z;
         st.dz1 = b.inv_z - c.inv_z;
 
-        st.r2  = c.r;
-        st.dr0 = a.r - c.r;
-        st.dr1 = b.r - c.r;
+        st.r2  = c.r * c.inv_z;
+        st.dr0 = a.r * a.inv_z - st.r2;
+        st.dr1 = b.r * b.inv_z - st.r2;
 
-        st.g2  = c.g;
-        st.dg0 = a.g - c.g;
-        st.dg1 = b.g - c.g;
+        st.g2  = c.g * c.inv_z;
+        st.dg0 = a.g * a.inv_z - st.g2;
+        st.dg1 = b.g * b.inv_z - st.g2;
 
-        st.b2  = c.b;
-        st.db0 = a.b - c.b;
-        st.db1 = b.b - c.b;
+        st.b2  = c.b * c.inv_z;
+        st.db0 = a.b * a.inv_z - st.b2;
+        st.db1 = b.b * b.inv_z - st.b2;
 
         st.mat = (a.pad < -1.5f && b.pad < -1.5f && c.pad < -1.5f) ? -2.0f : 0.0f;
     } else {
@@ -2589,6 +2683,25 @@ __device__ __forceinline__ SharedTriV4 make_shared_tri_v4(
         st.b2 = 0.0f; st.db0 = 0.0f; st.db1 = 0.0f;
         st.mat = 0.0f;
     }
+    return st;
+}
+
+
+__device__ __forceinline__ SharedTriV4 load_shared_tri_v4(
+    const SpatialRTProjVert* pv, const int* tris, int entry
+) {
+    int tri_id = entry >> 1;
+    SpatialRTProjVert a = pv[tris[tri_id * 3 + 0]];
+    SpatialRTProjVert b = pv[tris[tri_id * 3 + 1]];
+    SpatialRTProjVert c = pv[tris[tri_id * 3 + 2]];
+    if (a.z_cm < NEAR_CLIP_CM || b.z_cm < NEAR_CLIP_CM || c.z_cm < NEAR_CLIP_CM) {
+        SpatialRTProjVert polygon[4];
+        clip_near_triangle(a, b, c, polygon);
+        int piece = entry & 1;
+        a = polygon[0]; b = polygon[piece + 1]; c = polygon[piece + 2];
+    }
+    SharedTriV4 st = make_shared_tri_v4(a, b, c);
+    st.entry = entry;
     return st;
 }
 
@@ -2860,6 +2973,7 @@ __global__ __launch_bounds__(256, HAS_TABLETOP ? 3 : 4) void k_raster_lightfield
         float best_r = 0.0f, best_g = 0.0f, best_b = 0.0f;
         float best_z = 1e9f;
         float best_mat = 0.0f;
+        int best_entry = -1;
 
         if (valid_px) {
             float rx = (float(px) + 0.5f - s_cam.cx) * s_inv_focal;
@@ -2964,17 +3078,14 @@ __global__ __launch_bounds__(256, HAS_TABLETOP ? 3 : 4) void k_raster_lightfield
                 float sample_x = float(px) + 0.5f;
                 float sample_y = float(py) + 0.5f;
                 float best_inv_z = (best_z < 1e8f && best_z > 1e-4f) ? (1.0f / best_z) : 0.0f;
+                const float background_inv_z = best_inv_z;
                 bool hit_dyn = false;
 
                 for (int base = 0; base < count; base += 32) {
                     int chunk = min(32, count - base);
                     if (lin_tid < chunk) {
-                        int tri_id = int(tile_lists[flat_tile * size_t(max_tile_tris) + base + lin_tid]);
-                        s_tris[lin_tid] = make_shared_tri_v4(
-                            pv[tris[tri_id * 3 + 0]],
-                            pv[tris[tri_id * 3 + 1]],
-                            pv[tris[tri_id * 3 + 2]]
-                        );
+                        int entry = int(tile_lists[flat_tile * size_t(max_tile_tris) + base + lin_tid]);
+                        s_tris[lin_tid] = load_shared_tri_v4(pv, tris, entry);
                     }
                     __syncthreads();
 
@@ -2987,8 +3098,9 @@ __global__ __launch_bounds__(256, HAS_TABLETOP ? 3 : 4) void k_raster_lightfield
                                 float w1 = fmaf(t.e1a, sample_x, fmaf(t.e1b, sample_y, t.e1c));
                                 if (w1 >= -1e-6f && (w0 + w1) <= 1.0f + 1e-6f) {
                                     float iz = fmaf(w0, t.dz0, fmaf(w1, t.dz1, t.z2));
-                                    if (iz > best_inv_z && iz > 1e-6f) {
+                                    if (iz > 1e-6f && prefer_dynamic_depth<true>(iz, best_inv_z, t.entry, best_entry, background_inv_z)) {
                                         best_inv_z = iz;
+                                        best_entry = t.entry;
                                         best_r = fmaf(w0, t.dr0, fmaf(w1, t.dr1, t.r2));
                                         best_g = fmaf(w0, t.dg0, fmaf(w1, t.dg1, t.g2));
                                         best_b = fmaf(w0, t.db0, fmaf(w1, t.db1, t.b2));
@@ -3004,6 +3116,9 @@ __global__ __launch_bounds__(256, HAS_TABLETOP ? 3 : 4) void k_raster_lightfield
 
                 if (valid_px && hit_dyn) {
                     best_z = 1.0f / best_inv_z;
+                    best_r *= best_z;
+                    best_g *= best_z;
+                    best_b *= best_z;
                 }
             }
 
@@ -3285,6 +3400,7 @@ __global__ void k_raster_gbuffer_v4(
     float best_z = 1e9f;
     float best_inv_z = 0.0f;
     float best_mat = 0.0f;
+    int best_entry = -1;
     bool modified = false;
 
     if (valid_px) {
@@ -3337,6 +3453,7 @@ __global__ void k_raster_gbuffer_v4(
         }
     }
 
+    const float background_inv_z = best_inv_z;
     if (count > 0) {
         const SpatialRTProjVert* pv = pv_all + size_t(cam_i) * V;
         float sample_x = float(px) + 0.5f;
@@ -3346,12 +3463,8 @@ __global__ void k_raster_gbuffer_v4(
         for (int base = 0; base < count; base += 32) {
             int chunk = min(32, count - base);
             if (lin_tid < chunk) {
-                int tri_id = int(tile_lists[flat_tile * size_t(max_tile_tris) + base + lin_tid]);
-                s_tris[lin_tid] = make_shared_tri_v4(
-                    pv[tris[tri_id * 3 + 0]],
-                    pv[tris[tri_id * 3 + 1]],
-                    pv[tris[tri_id * 3 + 2]]
-                );
+                int entry = int(tile_lists[flat_tile * size_t(max_tile_tris) + base + lin_tid]);
+                s_tris[lin_tid] = load_shared_tri_v4(pv, tris, entry);
             }
             __syncthreads();
 
@@ -3364,8 +3477,9 @@ __global__ void k_raster_gbuffer_v4(
                         float w1 = fmaf(t.e1a, sample_x, fmaf(t.e1b, sample_y, t.e1c));
                         if (w1 >= -1e-6f && (w0 + w1) <= 1.0f + 1e-6f) {
                             float iz = fmaf(w0, t.dz0, fmaf(w1, t.dz1, t.z2));
-                            if (iz > best_inv_z && iz > 1e-6f) {
+                            if (iz > 1e-6f && prefer_dynamic_depth<true>(iz, best_inv_z, t.entry, best_entry, background_inv_z)) {
                                 best_inv_z = iz;
+                                best_entry = t.entry;
                                 best_r = fmaf(w0, t.dr0, fmaf(w1, t.dr1, t.r2));
                                 best_g = fmaf(w0, t.dg0, fmaf(w1, t.dg1, t.g2));
                                 best_b = fmaf(w0, t.db0, fmaf(w1, t.db1, t.b2));
@@ -3381,6 +3495,9 @@ __global__ void k_raster_gbuffer_v4(
 
         if (valid_px && hit_dyn) {
             best_z = 1.0f / best_inv_z;
+            best_r *= best_z;
+            best_g *= best_z;
+            best_b *= best_z;
             modified = true;
         }
     }

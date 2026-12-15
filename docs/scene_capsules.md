@@ -30,6 +30,10 @@ spatialrt inspect my_scene_capsule.npz
 
 ## 2. Baking Capsules on Non-RTX GPUs (`A100 / A800 / H100 / H800`)
 
+`tri_colors_rgb`, when supplied, defaults to normalized sRGB. Use
+`color_space="linear"` for already-linear albedo. See the
+[color input contract](color_management.md) before migrating an existing bake.
+
 You do **not** need Unreal Engine or an RTX GPU to create Scene Capsules. `bake_capsule_from_mesh_gpu` traces 6-face spherical probes with directional sun shadows, sky hemisphere GI, ACES filmic tone-mapping, and an Exact-EDT 3D-ESDF directly in PyTorch CUDA on any datacenter GPU in **2–4 seconds**:
 
 ```python

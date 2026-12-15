@@ -8,7 +8,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "spatialrt"
 dynamic = ["version"]
-description = "A high-throughput pure-CUDA photorealistic embodied interaction engine without a graphics pipeline"
+description = "High-throughput CUDA and Metal photorealistic embodied interaction without a graphics context"
 readme = "README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.10"
@@ -23,6 +23,7 @@ keywords = [
   "rl-infra",
   "robot-learning",
   "cuda",
+  "metal",
   "ascend-npu",
   "gpu-computing",
   "isaac-lab",
@@ -35,6 +36,7 @@ keywords = [
   "pytorch",
   "cross-platform",
   "linux",
+  "macos",
   "windows",
 ]
 classifiers = [
@@ -61,6 +63,9 @@ dev = ["pytest>=7.4", "ruff>=0.4"]
 
 [project.scripts]
 spatialrt = "spatialrt.cli:main"
+
+[tool.setuptools.package-data]
+spatialrt = ["_csrc/*", "_bin/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -36,6 +36,8 @@ struct __align__(16) SpatialRTCam {
 };
 
 struct __align__(16) SpatialRTProjVert {
+    // Below the 1.2 cm near plane sx/sy are homogeneous screen numerators
+    // (screen * z); inv_z is zero. The layout remains 32 bytes.
     float sx;
     float sy;
     float inv_z;
