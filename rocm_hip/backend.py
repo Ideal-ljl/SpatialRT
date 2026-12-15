@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import importlib
 import json
@@ -19,7 +20,9 @@ from typing import Any
 
 _ROOT = Path(__file__).resolve().parent
 _STAMP_NAME = ".build-fingerprint.json"
+_LOCK_NAME = ".build.lock"
 _FINGERPRINT_FORMAT = 1
+_LOADED_FINGERPRINT: dict[str, Any] | None = None
 _SOURCE_FILES = (
     "CMakeLists.txt",
     "setup.py",
@@ -153,33 +156,68 @@ def ensure_spatialrt_hip_lib(*, build: bool = True) -> Path:
 
     No ROCm or torch import occurs until this function is explicitly called.
     """
+    global _LOADED_FINGERPRINT
+
     root = _require_controlled_root(_ROOT)
     library = root / "_lib" / "libspatialrt_hip.so"
-    arch = _requested_arch()
-    fingerprint = _build_fingerprint(root, arch)
-    if _artifacts_complete(root) and _read_stamp(root) == fingerprint:
+    with (root / _LOCK_NAME).open("a+b") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        arch = _requested_arch()
+        fingerprint = _build_fingerprint(root, arch)
+        loaded_module = sys.modules.get("rocm_hip._C")
+        if loaded_module is not None:
+            if _LOADED_FINGERPRINT is None:
+                raise RuntimeError(
+                    "loaded rocm_hip._C identity cannot be proven; restart the process"
+                )
+            if _LOADED_FINGERPRINT != fingerprint:
+                raise RuntimeError(
+                    "requested ROCm build fingerprint differs from the loaded module; restart the process"
+                )
+            if not _artifacts_complete(root) or _read_stamp(root) != fingerprint:
+                raise RuntimeError(
+                    "ROCm artifact changed after the module was loaded; restart or rebuild in a fresh process"
+                )
+            return library
+        if _LOADED_FINGERPRINT is not None:
+            raise RuntimeError(
+                "loaded rocm_hip._C identity cannot be proven after module removal; restart the process"
+            )
+
+        if _artifacts_complete(root) and _read_stamp(root) == fingerprint:
+            importlib.import_module("rocm_hip._C")
+            _LOADED_FINGERPRINT = fingerprint
+            if not _artifacts_complete(root) or _read_stamp(root) != fingerprint:
+                raise RuntimeError(
+                    "ROCm artifact changed while loading the module; restart the process"
+                )
+            return library
+        if not build:
+            raise RuntimeError("ROCm/HIP backend has no matching complete build")
+
+        _clean_build_artifacts(root)
+        build_dir = root / "build"
+        subprocess.run([
+            "cmake", "-S", str(root), "-B", str(build_dir),
+            f"-DCMAKE_HIP_ARCHITECTURES={arch}", f"-DCMAKE_INSTALL_PREFIX={root}",
+        ], check=True)
+        subprocess.run([
+            "cmake", "--build", str(build_dir), "--target", "install", "-j",
+        ], check=True)
+        env = os.environ.copy()
+        env["PYTORCH_ROCM_ARCH"] = arch
+        subprocess.run([
+            sys.executable, str(root / "setup.py"), "build_ext", "--inplace", "--force",
+        ], cwd=root, env=env, check=True)
+        if not _artifacts_complete(root):
+            raise RuntimeError("ROCm/HIP build completed without all required artifacts")
+        importlib.invalidate_caches()
         importlib.import_module("rocm_hip._C")
+        _LOADED_FINGERPRINT = fingerprint
+        _write_stamp_atomic(root, fingerprint)
+        if not _artifacts_complete(root) or _read_stamp(root) != fingerprint:
+            raise RuntimeError("ROCm artifact changed before build completion; restart the process")
         return library
-    if not build:
-        raise RuntimeError("ROCm/HIP backend has no matching complete build")
-    _clean_build_artifacts(root)
-    build_dir = root / "build"
-    subprocess.run([
-        "cmake", "-S", str(root), "-B", str(build_dir),
-        f"-DCMAKE_HIP_ARCHITECTURES={arch}", f"-DCMAKE_INSTALL_PREFIX={root}",
-    ], check=True)
-    subprocess.run(["cmake", "--build", str(build_dir), "--target", "install", "-j"], check=True)
-    env = os.environ.copy()
-    env["PYTORCH_ROCM_ARCH"] = arch
-    subprocess.run([
-        sys.executable, str(root / "setup.py"), "build_ext", "--inplace", "--force",
-    ], cwd=root, env=env, check=True)
-    importlib.invalidate_caches()
-    importlib.import_module("rocm_hip._C")
-    if not _artifacts_complete(root):
-        raise RuntimeError("ROCm/HIP build completed without all required artifacts")
-    _write_stamp_atomic(root, fingerprint)
-    return library
 
 
 class SplitSpaceHipSensor:
