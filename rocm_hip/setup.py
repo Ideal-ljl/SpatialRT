@@ -23,6 +23,10 @@ if not (LIB / "libspatialrt_hip.so").is_file():
 if not os.environ.get("PYTORCH_ROCM_ARCH"):
     raise RuntimeError("Set PYTORCH_ROCM_ARCH for the target ROCm GPU")
 
+qualification_macros = []
+if os.environ.get("SPATIALRT_HIP_QUALIFICATION", "0") == "1":
+    qualification_macros.append(("SPATIALRT_QUALIFICATION_INSTRUMENTATION", "1"))
+
 setup(
     name="spatialrt-rocm-hip-mode-b",
     version="0.1.0",
@@ -33,6 +37,7 @@ setup(
         library_dirs=[str(LIB)],
         libraries=["spatialrt_hip", "c10_hip", "torch_hip"],
         runtime_library_dirs=["$ORIGIN/_lib"],
+        define_macros=qualification_macros,
         extra_compile_args=["-O2", "-std=c++20", "-Wall", "-Wextra"],
     )],
     cmdclass={"build_ext": BuildExtension},

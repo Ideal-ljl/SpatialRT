@@ -49,6 +49,17 @@ def test_build_is_portable_and_dependency_minimal() -> None:
         assert forbidden not in setup
 
 
+def test_qualification_instrumentation_is_opt_in() -> None:
+    setup = _text("setup.py")
+    adapter = _text("csrc/torch_adapter.cpp")
+    assert 'os.environ.get("SPATIALRT_HIP_QUALIFICATION", "0") == "1"' in setup
+    assert "SPATIALRT_QUALIFICATION_INSTRUMENTATION" in setup
+    assert "define_macros=qualification_macros" in setup
+    for stage in ("guard", "current_stream", "pointer_extraction", "native_checked_dispatch"):
+        assert stage in adapter
+    assert adapter.count("#if defined(SPATIALRT_QUALIFICATION_INSTRUMENTATION)") >= 3
+
+
 def test_checked_descriptor_and_torch_adapter_are_fail_closed() -> None:
     kernel = _text("csrc/splitspace_kernels_hip.hip")
     adapter = _text("csrc/torch_adapter.cpp")
@@ -91,6 +102,7 @@ def test_readme_has_bounded_support_matrix_and_limitations() -> None:
         "Mode-B", "MI210", "B1024", "B1025", "VisualDR", "ESDF", "Mode-A",
         "current stream", "submitted, not completed", "CMAKE_HIP_ARCHITECTURES",
         "PYTORCH_ROCM_ARCH",
+        "qualification-only",
     ):
         assert required in readme
     assert "all AMD" not in readme

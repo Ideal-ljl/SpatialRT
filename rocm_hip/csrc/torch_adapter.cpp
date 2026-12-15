@@ -19,9 +19,15 @@ namespace {
 using torch::Tensor;
 
 #if defined(SPATIALRT_QUALIFICATION_INSTRUMENTATION)
-// Qualification-only counter. Production builds contain neither this state nor
-// its increment and do not register the associated private hooks.
-std::atomic<uint64_t> lightfield_checked_dispatch_count{0};
+// Qualification-only counters. Production builds contain neither this state nor
+// its increments and do not register the associated private hooks.
+struct QualificationStageCounters {
+    std::atomic<uint64_t> guard{0};
+    std::atomic<uint64_t> current_stream{0};
+    std::atomic<uint64_t> pointer_extraction{0};
+    std::atomic<uint64_t> native_checked_dispatch{0};
+};
+QualificationStageCounters qualification_stage_counts;
 #endif
 
 constexpr int64_t kMaxProbeTexels = 100663296;
@@ -232,7 +238,13 @@ Tensor render_lightfield_rgbd_out_trusted(
         }
     }
     const c10::hip::HIPGuard guard(device.index());
+#if defined(SPATIALRT_QUALIFICATION_INSTRUMENTATION)
+    qualification_stage_counts.guard.fetch_add(1, std::memory_order_relaxed);
+#endif
     const auto stream = c10::hip::getCurrentHIPStream(device.index());
+#if defined(SPATIALRT_QUALIFICATION_INSTRUMENTATION)
+    qualification_stage_counts.current_stream.fetch_add(1, std::memory_order_relaxed);
+#endif
 
     static_assert(sizeof(SpatialRTRenderLightFieldBatchDesc) == 312);
     static_assert(alignof(SpatialRTRenderLightFieldBatchDesc) == 8);
@@ -272,6 +284,9 @@ Tensor render_lightfield_rgbd_out_trusted(
     d.exp_scale = static_cast<float>(exposure);
     d.shadow_mode = shadow_mode; d.mode = 1;
     d.cams_per_world = cams_per_world; d.stream = stream.stream();
+#if defined(SPATIALRT_QUALIFICATION_INSTRUMENTATION)
+    qualification_stage_counts.pointer_extraction.fetch_add(1, std::memory_order_relaxed);
+#endif
 
     const std::array<Tensor, 15> lightfield_tensors = {
         v_pos, v_nrm, v_col, v_link, tris, probes_pos, probes_rgb, probes_rad,
@@ -279,7 +294,8 @@ Tensor render_lightfield_rgbd_out_trusted(
     for (const auto& tensor : lightfield_tensors) record(tensor, stream);
 
 #if defined(SPATIALRT_QUALIFICATION_INSTRUMENTATION)
-    lightfield_checked_dispatch_count.fetch_add(1, std::memory_order_relaxed);
+    qualification_stage_counts.native_checked_dispatch.fetch_add(
+        1, std::memory_order_relaxed);
 #endif
     const int status = spatialrt_hip_render_lightfield_batch_checked(&d);
     TORCH_CHECK(status == 0,
@@ -298,11 +314,22 @@ TORCH_LIBRARY_IMPL(spatialrt_hip, CUDA, m) {
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #if defined(SPATIALRT_QUALIFICATION_INSTRUMENTATION)
-    m.def("_lightfield_checked_dispatch_count", [] {
-        return lightfield_checked_dispatch_count.load(std::memory_order_relaxed);
+    m.def("_qualification_stage_counts", [] {
+        pybind11::dict counts;
+        counts["guard"] = qualification_stage_counts.guard.load(std::memory_order_relaxed);
+        counts["current_stream"] = qualification_stage_counts.current_stream.load(
+            std::memory_order_relaxed);
+        counts["pointer_extraction"] = qualification_stage_counts.pointer_extraction.load(
+            std::memory_order_relaxed);
+        counts["native_checked_dispatch"] =
+            qualification_stage_counts.native_checked_dispatch.load(std::memory_order_relaxed);
+        return counts;
     });
-    m.def("_reset_lightfield_checked_dispatch_count", [] {
-        lightfield_checked_dispatch_count.store(0, std::memory_order_relaxed);
+    m.def("_reset_qualification_stage_counts", [] {
+        qualification_stage_counts.guard.store(0, std::memory_order_relaxed);
+        qualification_stage_counts.current_stream.store(0, std::memory_order_relaxed);
+        qualification_stage_counts.pointer_extraction.store(0, std::memory_order_relaxed);
+        qualification_stage_counts.native_checked_dispatch.store(0, std::memory_order_relaxed);
     });
     m.def("_validate_lightfield_aggregate_bounds",
           [](int64_t P, int64_t S, int64_t N, int64_t height, int64_t width) {

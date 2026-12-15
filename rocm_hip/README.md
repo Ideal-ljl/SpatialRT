@@ -91,6 +91,10 @@ ROCR_VISIBLE_DEVICES=0 python -m pytest tests/test_rocm_hip_mi210.py -q
 
 The hardware test covers build/import/smoke, B1/B32/B256/B1024, exact physical-B1024 equality with concatenated 4x physical-B256 through the same HIP implementation, B1025 pre-device rejection, current-stream ordering/lifetime, reusable pointers, and finite FP16 `[N,H,W,4]` output. The decomposition equality is an isolation check, not an independent renderer oracle.
 
+Setting `SPATIALRT_HIP_QUALIFICATION=1` before building the adapter enables
+qualification-only private stage counters used by these tests. Default builds contain
+no counters or hooks; they are not public API.
+
 ## Known limitations
 
 - Qualified only on MI210/gfx90a with the recorded local ROCm/PyTorch stack.

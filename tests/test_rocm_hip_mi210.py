@@ -6,12 +6,18 @@ from __future__ import annotations
 
 import gc
 import importlib
+import math
+import os
+from pathlib import Path
 
 import pytest
 import torch
 from rocm_hip_fixture import make_fixture, make_workspaces
 
 from rocm_hip import SplitSpaceHipSensor, ensure_spatialrt_hip_lib
+from spatialrt.ops.splitspace import SplitSpaceSensor, _CameraDataCompat
+
+os.environ["SPATIALRT_HIP_QUALIFICATION"] = "1"
 
 pytestmark = pytest.mark.skipif(torch.version.hip is None, reason="requires PyTorch ROCm")
 
@@ -19,14 +25,57 @@ pytestmark = pytest.mark.skipif(torch.version.hip is None, reason="requires PyTo
 @pytest.fixture(scope="module", autouse=True)
 def _load_extension():
     if torch.version.hip is not None:
+        root = Path(__file__).resolve().parents[1] / "rocm_hip"
+        for extension in root.glob("_C*.so"):
+            extension.unlink()
+        for adapter_object in (root / "build").glob("**/torch_adapter.o"):
+            adapter_object.unlink()
         ensure_spatialrt_hip_lib()
         importlib.import_module("rocm_hip._C")
 
 
-def render_out(args, h, w, workspaces):
+def render_out(args, h, w, workspaces, *, cams_per_world=1):
     return torch.ops.spatialrt_hip.render_lightfield_rgbd_out_trusted(
-        *args, *workspaces, 1, 120.0, 1.0, 0
+        *args, *workspaces, cams_per_world, 120.0, 1.0, 0
     )
+
+
+def qualification_extension():
+    module = importlib.import_module("rocm_hip._C")
+    assert hasattr(module, "_qualification_stage_counts")
+    return module
+
+
+def upstream_cameras_and_link_poses():
+    device = torch.device("cuda")
+    sensor = object.__new__(SplitSpaceSensor)
+    sensor.visual_dr = None
+    sensor._offset_pos = torch.tensor([[0.02, 0.0, 0.01]], device=device)
+    sensor._offset_quat = torch.tensor([[1.0, 0.0, 0.0, 0.0]], device=device)
+    sensor._basis_fwd = torch.tensor([[1.0, 0.0, 0.0]], device=device)
+    sensor._basis_rgt = torch.tensor([[0.0, -1.0, 0.0]], device=device)
+    sensor._basis_up = torch.tensor([[0.0, 0.0, 1.0]], device=device)
+    sensor.data = _CameraDataCompat(
+        output={},
+        pos_w=torch.empty((0, 3), device=device),
+        quat_w_ros=torch.empty((0, 4), device=device),
+    )
+    base_pos = torch.tensor([
+        [0.0, -0.08, 0.0], [0.0, 0.08, 0.0],
+        [0.0, -0.08, 0.0], [0.0, 0.08, 0.0],
+    ], device=device)
+    base_quat = torch.tensor([[1.0, 0.0, 0.0, 0.0]] * 4, device=device)
+    cams = sensor.convert_rh_cam_to_cuda_deg(base_pos, base_quat)
+    link_states = torch.tensor([
+        [[0.05, -0.03, 0.02, math.cos(math.pi / 18), 0.0, 0.0,
+          math.sin(math.pi / 18)]],
+        [[-0.04, 0.02, -0.01, math.cos(math.pi / 24), 0.0,
+          math.sin(math.pi / 24), 0.0]],
+    ], device=device)
+    poses = SplitSpaceSensor.convert_rh_links_to_cuda(link_states)
+    assert not torch.equal(poses[..., :3], torch.zeros_like(poses[..., :3]))
+    assert not torch.equal(poses[..., 3:6], torch.zeros_like(poses[..., 3:6]))
+    return cams, link_states, poses
 
 
 def test_mi210_build_import_smoke_and_batch_matrix():
@@ -35,7 +84,7 @@ def test_mi210_build_import_smoke_and_batch_matrix():
     assert path.is_file()
     importlib.import_module("rocm_hip._C")
     sensor = SplitSpaceHipSensor()
-    for n in (1, 32, 256):
+    for n in (1, 32, 256, 1024):
         args, (h, w) = make_fixture(torch, n)
         ws = make_workspaces(torch, args, h, w)
         pointer = ws[0].data_ptr()
@@ -56,7 +105,11 @@ def test_mi210_build_import_smoke_and_batch_matrix():
 def test_physical_b1024_equals_four_physical_b256_exact():
     args, (h, w) = make_fixture(torch, 1024)
     physical_ws = make_workspaces(torch, args, h, w)
+    ext = qualification_extension()
+    ext._reset_qualification_stage_counts()
     physical = render_out(args, h, w, physical_ws)
+    assert ext._qualification_stage_counts()["native_checked_dispatch"] == 1
+    ext._reset_qualification_stage_counts()
     chunks = []
     for start in range(0, 1024, 256):
         chunk_args = (*args[:8], args[8][start:start + 256].contiguous(),
@@ -65,6 +118,7 @@ def test_physical_b1024_equals_four_physical_b256_exact():
         chunks.append(render_out(chunk_args, h, w, chunk_ws).clone())
     logical = torch.cat(chunks)
     torch.cuda.synchronize()
+    assert ext._qualification_stage_counts()["native_checked_dispatch"] == 4
     assert torch.equal(physical, logical)
     assert torch.isfinite(physical).all().item()
 
@@ -72,12 +126,64 @@ def test_physical_b1024_equals_four_physical_b256_exact():
 def test_b1025_rejects_before_pointer_stream_or_dispatch():
     args, (h, w) = make_fixture(torch, 1025, device="cuda")
     ws = make_workspaces(torch, args, h, w)
+    out_ptr = ws[0].data_ptr()
+    workspace_ptrs = tuple(t.data_ptr() for t in ws[1:])
+    for index, tensor in enumerate(ws):
+        tensor.fill_(index + 11)
+    sentinels = tuple(t.clone() for t in ws)
     torch.cuda.synchronize()
     torch.cuda.reset_peak_memory_stats()
     before = torch.cuda.max_memory_allocated()
+    ext = qualification_extension()
+    ext._reset_qualification_stage_counts()
     with pytest.raises(RuntimeError, match="batch"):
         render_out(args, h, w, ws)
+    assert ext._qualification_stage_counts() == {
+        "guard": 0,
+        "current_stream": 0,
+        "pointer_extraction": 0,
+        "native_checked_dispatch": 0,
+    }
     assert torch.cuda.max_memory_allocated() == before
+    assert ws[0].data_ptr() == out_ptr
+    assert tuple(t.data_ptr() for t in ws[1:]) == workspace_ptrs
+    assert all(torch.equal(actual, expected) for actual, expected in zip(ws, sentinels))
+
+
+def test_upstream_pose_converters_dynamic_mesh_and_two_world_camera_isolation():
+    args, (h, w) = make_fixture(torch, 4)
+    cams, link_states, poses = upstream_cameras_and_link_poses()
+    dynamic_args = (*args[:8], poses, cams)
+    dynamic = render_out(dynamic_args, h, w,
+                         make_workspaces(torch, dynamic_args, h, w),
+                         cams_per_world=2).clone()
+
+    empty = (
+        torch.empty((0, 3), dtype=torch.float32, device="cuda"),
+        torch.empty((0, 3), dtype=torch.float32, device="cuda"),
+        torch.empty((0, 4), dtype=torch.float32, device="cuda"),
+        torch.empty((0,), dtype=torch.int32, device="cuda"),
+        torch.empty((0, 3), dtype=torch.int32, device="cuda"),
+    )
+    static_args = (*empty, *args[5:8],
+                   torch.empty((2, 0, 7), dtype=torch.float32, device="cuda"), cams)
+    static = render_out(static_args, h, w,
+                        make_workspaces(torch, static_args, h, w),
+                        cams_per_world=2).clone()
+    torch.cuda.synchronize()
+    changed_by_mesh = torch.any(dynamic != static, dim=-1)
+    assert changed_by_mesh.any(dim=(1, 2)).tolist() == [True, True, True, True]
+
+    moved_states = link_states.clone()
+    moved_states[0, 0, :3] = torch.tensor([0.05, -0.03, 4.0], device="cuda")
+    moved_poses = SplitSpaceSensor.convert_rh_links_to_cuda(moved_states)
+    moved_args = (*args[:8], moved_poses, cams)
+    moved = render_out(moved_args, h, w,
+                       make_workspaces(torch, moved_args, h, w),
+                       cams_per_world=2).clone()
+    torch.cuda.synchronize()
+    changed_by_pose = torch.any(dynamic != moved, dim=-1).any(dim=(1, 2))
+    assert changed_by_pose.tolist() == [True, True, False, False]
 
 
 def test_current_stream_ordering_and_recorded_lifetimes():
