@@ -152,6 +152,10 @@ def test_fingerprint_mismatch_forces_clean_rebuild(monkeypatch, tmp_path, mutati
     backend.ensure_spatialrt_hip_lib()
 
     assert len(calls) == 3
+    configure = calls[0]
+    build = calls[1]
+    assert "-DCMAKE_BUILD_TYPE=Release" in configure
+    assert build[build.index("--config") + 1] == "Release"
     assert calls[-1][-2:] == ["--inplace", "--force"]
     assert json.loads((root / backend._STAMP_NAME).read_text(encoding="utf-8")) == backend._build_fingerprint(
         root, backend._requested_arch()

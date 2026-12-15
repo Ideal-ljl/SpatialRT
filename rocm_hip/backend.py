@@ -199,10 +199,12 @@ def ensure_spatialrt_hip_lib(*, build: bool = True) -> Path:
         build_dir = root / "build"
         subprocess.run([
             "cmake", "-S", str(root), "-B", str(build_dir),
-            f"-DCMAKE_HIP_ARCHITECTURES={arch}", f"-DCMAKE_INSTALL_PREFIX={root}",
+            "-DCMAKE_BUILD_TYPE=Release", f"-DCMAKE_HIP_ARCHITECTURES={arch}",
+            f"-DCMAKE_INSTALL_PREFIX={root}",
         ], check=True)
         subprocess.run([
-            "cmake", "--build", str(build_dir), "--target", "install", "-j",
+            "cmake", "--build", str(build_dir), "--config", "Release",
+            "--target", "install", "-j",
         ], check=True)
         env = os.environ.copy()
         env["PYTORCH_ROCM_ARCH"] = arch
