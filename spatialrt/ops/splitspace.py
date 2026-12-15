@@ -22,6 +22,7 @@ import torch
 import torch.nn.functional as F
 
 from .compiler import ensure_spatialrt_cuda_lib
+from .color import ColorSpace, material_colors, validate_color_space
 from .esdf import ESDFCollider
 from .visual_dr import VisualDRCfg, VisualDRController
 
@@ -86,7 +87,11 @@ class _CameraDataCompat:
 
 
 class DynamicMeshRegistry:
-    """Holds 3D triangle meshes for articulated robot links & movable objects (in right-handed meters)."""
+    """RH meter-space meshes with normalized sRGB color inputs by default.
+
+    Declare ``color_space="linear"`` for already-linear albedo. Color-space
+    conversion and validation happen at registration, never per render call.
+    """
 
     def __init__(self) -> None:
         self._v_pos: list[np.ndarray] = []
@@ -108,11 +113,24 @@ class DynamicMeshRegistry:
         vertex_normals_m: np.ndarray | None = None,
         vertex_roughness: np.ndarray | None = None,
         name: str | None = None,
+        *,
+        color_space: ColorSpace = "srgb",
     ) -> int:
+        """Register an RH, meter-space mesh.
+
+        color_rgb and vertex_colors_rgb use color_space for every material mode.
+        Defaults to normalized sRGB; already-linear albedo needs explicit
+        color_space="linear". Unlit materials (-1.5 <= roughness < 0) bypass
+        lighting/tone mapping. Roughness below -1.5 selects a separate oak palette.
+        """
+        validate_color_space(color_space)
         v_m = np.asarray(verts_m, dtype=np.float32).reshape(-1, 3)
         f_i = np.asarray(tris, dtype=np.int32).reshape(-1, 3)
         if len(v_m) == 0 or len(f_i) == 0:
-            return self.add_box_link((0.001, 0.001, 0.001), color_rgb=color_rgb, name=name)
+            return self.add_box_link(
+                (0.001, 0.001, 0.001), color_rgb=color_rgb, roughness=roughness,
+                name=name, color_space=color_space,
+            )
 
         v_lh = np.empty_like(v_m)
         v_lh[:, 0] = v_m[:, 0] * 100.0
@@ -139,17 +157,26 @@ class DynamicMeshRegistry:
         else:
             nrm = auto_nrm
 
-        if vertex_roughness is not None and len(vertex_roughness) == len(v_lh):
-            vr = np.asarray(vertex_roughness, dtype=np.float32).reshape(len(v_lh), 1)
+        if vertex_roughness is not None:
+            vr = np.asarray(vertex_roughness, dtype=np.float32)
+            if vr.shape not in ((len(v_lh),), (len(v_lh), 1)):
+                raise ValueError(f"vertex_roughness must have shape ({len(v_lh)},) or ({len(v_lh)}, 1)")
+            vr = vr.reshape(len(v_lh), 1)
         else:
             vr = np.full((len(v_lh), 1), float(roughness), dtype=np.float32)
+        if not np.isfinite(vr).all():
+            raise ValueError("roughness must contain only finite values")
 
         if vertex_colors_rgb is not None:
-            vc = np.asarray(vertex_colors_rgb, dtype=np.float32).reshape(len(v_lh), 3)
-            col = np.concatenate([vc, vr], axis=1)
+            vc = np.asarray(vertex_colors_rgb, dtype=np.float32)
+            if vc.shape != (len(v_lh), 3):
+                raise ValueError(f"vertex_colors_rgb must have shape ({len(v_lh)}, 3), got {vc.shape}")
         else:
-            vc = np.tile(np.array([color_rgb[0], color_rgb[1], color_rgb[2]], dtype=np.float32), (len(v_lh), 1))
-            col = np.concatenate([vc, vr], axis=1)
+            color = np.asarray(color_rgb, dtype=np.float32)
+            if color.shape != (3,):
+                raise ValueError(f"color_rgb must have shape (3,), got {color.shape}")
+            vc = np.tile(color, (len(v_lh), 1))
+        col = np.concatenate([material_colors(vc, vr[:, 0], color_space), vr], axis=1)
 
         lid = self.num_links
         self._v_pos.append(v_lh)
@@ -168,6 +195,8 @@ class DynamicMeshRegistry:
         color_rgb: tuple[float, float, float] = (0.85, 0.38, 0.15),
         roughness: float = 0.42,
         name: str | None = None,
+        *,
+        color_space: ColorSpace = "srgb",
     ) -> int:
         hx, hy, hz = 0.5 * size_xyz_m[0], 0.5 * size_xyz_m[1], 0.5 * size_xyz_m[2]
         verts = np.array([
@@ -179,7 +208,9 @@ class DynamicMeshRegistry:
             [0, 1, 5], [0, 5, 4], [2, 3, 7], [2, 7, 6],
             [1, 2, 6], [1, 6, 5], [3, 0, 4], [3, 4, 7],
         ], dtype=np.int32)
-        return self.add_link_mesh(verts, tris, color_rgb=color_rgb, roughness=roughness, name=name)
+        return self.add_link_mesh(
+            verts, tris, color_rgb=color_rgb, roughness=roughness, name=name, color_space=color_space,
+        )
 
     def add_cylinder_link(
         self,
@@ -189,6 +220,8 @@ class DynamicMeshRegistry:
         color_rgb: tuple[float, float, float] = (0.72, 0.74, 0.78),
         roughness: float = 0.32,
         name: str | None = None,
+        *,
+        color_space: ColorSpace = "srgb",
     ) -> int:
         ang = np.linspace(0.0, 2.0 * np.pi, segs, endpoint=False)
         ca, sa = np.cos(ang), np.sin(ang)
@@ -201,7 +234,10 @@ class DynamicMeshRegistry:
         for i in range(segs):
             j = (i + 1) % segs
             tris.extend([[i, j, segs + j], [i, segs + j, segs + i], [cb, j, i], [ct, segs + i, segs + j]])
-        return self.add_link_mesh(verts, np.asarray(tris, dtype=np.int32), color_rgb=color_rgb, roughness=roughness, name=name)
+        return self.add_link_mesh(
+            verts, np.asarray(tris, dtype=np.int32), color_rgb=color_rgb,
+            roughness=roughness, name=name, color_space=color_space,
+        )
 
     def add_procedural_tabletop(
         self,
@@ -210,6 +246,8 @@ class DynamicMeshRegistry:
         z_top_m: float = 0.0,
         color_rgb: tuple[float, float, float] = (0.76, 0.60, 0.42),
         name: str = "procedural_tabletop",
+        *,
+        color_space: ColorSpace = "srgb",
     ) -> int:
         """Adds a zero-texture-VRAM 3D procedural tabletop link (`roughness=-2.0` tag) supporting per-world Visual DR."""
         hx, hy = 0.5 * float(size_xy_m[0]), 0.5 * float(size_xy_m[1])
@@ -223,7 +261,9 @@ class DynamicMeshRegistry:
             [0, 1, 5], [0, 5, 4], [2, 3, 7], [2, 7, 6],
             [1, 2, 6], [1, 6, 5], [3, 0, 4], [3, 4, 7],
         ], dtype=np.int32)
-        return self.add_link_mesh(verts, tris, color_rgb=color_rgb, roughness=-2.0, name=name)
+        return self.add_link_mesh(
+            verts, tris, color_rgb=color_rgb, roughness=-2.0, name=name, color_space=color_space,
+        )
 
     def build_dict(self) -> dict[str, np.ndarray | int]:
         if self.num_links == 0:

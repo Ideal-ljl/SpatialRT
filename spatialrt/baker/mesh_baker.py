@@ -20,6 +20,7 @@ import torch
 import torch.nn.functional as F
 
 from ..ops.splitspace import DynamicMeshRegistry
+from ..ops.color import ColorSpace, linear_to_srgb, srgb_to_linear, to_linear_rgb, validate_color_space
 
 
 def load_obj_or_stl_mesh(mesh_path: str | Path) -> tuple[np.ndarray, np.ndarray]:
@@ -67,8 +68,11 @@ def load_urdf_dynamic_links(
     urdf_path: str | Path,
     body_names_order: list[str] | None = None,
     default_color: tuple[float, float, float] = (0.78, 0.80, 0.84),
+    *,
+    color_space: ColorSpace = "srgb",
 ) -> DynamicMeshRegistry:
-    """Parses visual `.obj`/`.stl` or primitive `<box>`/`<cylinder>` geometries from a robot `.urdf`."""
+    """Load URDF geometry; default_color uses normalized sRGB unless declared linear."""
+    validate_color_space(color_space)
     urdf_p = Path(urdf_path).resolve()
     base_dir = urdf_p.parent
     root = ET.parse(urdf_p).getroot()
@@ -113,9 +117,9 @@ def load_urdf_dynamic_links(
     for bname in order:
         if bname in link_geoms:
             v_m, f_i = link_geoms[bname]
-            reg.add_link_mesh(v_m, f_i, color_rgb=default_color, name=bname)
+            reg.add_link_mesh(v_m, f_i, color_rgb=default_color, name=bname, color_space=color_space)
         else:
-            reg.add_box_link((0.002, 0.002, 0.002), color_rgb=default_color, name=bname)
+            reg.add_box_link((0.002, 0.002, 0.002), color_rgb=default_color, name=bname, color_space=color_space)
     return reg
 
 
@@ -258,7 +262,7 @@ def _raycast_mesh_gpu(
         amb = 0.28 + 0.18 * hemi
         shade = (amb + 0.72 * ndl_sun + 0.22 * ndl_fill).unsqueeze(-1)
         lin = albedo * shade
-        srgb = ((lin * (2.51 * lin + 0.03)) / (lin * (2.43 * lin + 0.59) + 0.14)).clamp(0.0, 1.0).pow(1.0 / 2.2)
+        srgb = linear_to_srgb(((lin * (2.51 * lin + 0.03)) / (lin * (2.43 * lin + 0.59) + 0.14)).clamp(0.0, 1.0))
         out_rgb[hit_idx] = srgb
 
     return (out_rgb.clamp(0.0, 1.0) * 255.0 + 0.5).to(torch.uint8), best_t
@@ -275,8 +279,16 @@ def bake_capsule_from_mesh_gpu(
     esdf_res_m: float = 0.10,
     device: str | torch.device = "cuda:0",
     cast_sun_shadows: bool = True,
+    *,
+    color_space: ColorSpace = "srgb",
 ) -> Path:
-    """Bakes a complete SpatialRT Scene Capsule (`.npz`) from any static triangle mesh on any CUDA GPU."""
+    """Bake a mesh capsule. tri_colors_rgb defaults to normalized sRGB, as in the mesh registry."""
+    validate_color_space(color_space)
+    colors = None
+    if tri_colors_rgb is not None:
+        colors = np.asarray(to_linear_rgb(tri_colors_rgb, color_space), dtype=np.float32)
+        if colors.shape != (len(tris), 3):
+            raise ValueError(f"tri_colors_rgb must have shape ({len(tris)}, 3), got {colors.shape}")
     dev = torch.device(device)
     v = torch.from_numpy(np.asarray(verts_m, dtype=np.float32)).to(dev)
     f = torch.from_numpy(np.asarray(tris, dtype=np.int64)).to(dev)
@@ -288,8 +300,8 @@ def bake_capsule_from_mesh_gpu(
     e2 = v2 - v0
     nrm = F.normalize(torch.linalg.cross(e1, e2, dim=-1), dim=-1)
 
-    if tri_colors_rgb is not None:
-        t_rgb = torch.from_numpy(np.asarray(tri_colors_rgb, dtype=np.float32)).to(dev)
+    if colors is not None:
+        t_rgb = torch.from_numpy(colors).to(dev)
     else:
         ctr = (v0 + v1 + v2) / 3.0
         chk = ((torch.floor(ctr[:, 0] * 1.5) + torch.floor(ctr[:, 1] * 1.5)).remainder(2.0) == 0).float()
@@ -301,6 +313,7 @@ def bake_capsule_from_mesh_gpu(
         )
         wall_c = torch.tensor([[0.82, 0.80, 0.76]], device=dev).expand_as(floor_c)
         t_rgb = torch.where(is_floor.unsqueeze(-1), floor_c, wall_c)
+        t_rgb = srgb_to_linear(t_rgb)
 
     p_pos = np.asarray(probe_positions_m, dtype=np.float32).reshape(-1, 3)
     P = len(p_pos)

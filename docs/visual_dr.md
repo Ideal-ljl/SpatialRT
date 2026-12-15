@@ -1,5 +1,9 @@
 # Visual Domain Randomization (`VisualDRCfg`) for Pixel-E2E Sim-to-Real
 
+Full color overrides now default to sRGB (`full_color_space="srgb"`). Set
+`full_color_space="linear"` to preserve an existing linear sampling range.
+See the [color input contract](color_management.md) for conversion and migration.
+
 SpatialRT provides a GPU-vectorized **Visual Domain Randomization (`VisualDRCfg`)** subsystem designed for pixel-to-action end-to-end (`pixel-e2e`) RL, visuomotor imitation learning, and VLA post-training while preserving $O(1)$ static scene memory.
 
 - **Default Off (`visual_dr=None`)**: **0% performance overhead** and **0 MiB extra VRAM** (bit-exact with the unrandomized fast path).

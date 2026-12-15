@@ -17,11 +17,13 @@ Architecture:
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Sequence
 
 import torch
 import torch.nn.functional as F
+
+from .color import ColorSpace, to_linear_rgb, validate_color_space
 
 
 def _rpy_deg_to_quat_wxyz(rpy_deg: torch.Tensor) -> torch.Tensor:
@@ -71,6 +73,7 @@ class VisualDRCfg:
     full_color_link_indices: tuple[int, ...] = ()
     full_color_link_names: tuple[str, ...] = ()
     full_color_rgb_range: tuple[float, float] = (0.08, 0.95)
+    full_color_space: ColorSpace = field(default="srgb", kw_only=True)
     link_roughness_jitter: float = 0.15
 
     key_light_dir_jitter_deg: float = 0.0
@@ -220,6 +223,10 @@ class VisualDRController:
         device: torch.device,
         allow_cam_geom_dr: bool = True,
     ) -> None:
+        validate_color_space(cfg.full_color_space)
+        lo, hi = cfg.full_color_rgb_range
+        if not (math.isfinite(lo) and math.isfinite(hi) and 0 <= lo <= hi <= 1):
+            raise ValueError("full_color_rgb_range must be finite and ordered within [0, 1]")
         if not allow_cam_geom_dr and (cfg.has_cam_extrinsics_dr or cfg.has_cam_intrinsics_dr):
             raise ValueError(
                 "Mode A (GBufferSplitSpaceSensor) uses fixed-viewpoint pre-rendered 2D backgrounds; "
@@ -438,6 +445,7 @@ class VisualDRController:
             if bool(self._override_mask.any()):
                 n_ovr = int(self._override_mask.sum().item())
                 ovr_rgb = self._u((nw, n_ovr, 3), c_lo, c_hi, rng)
+                ovr_rgb = to_linear_rgb(ovr_rgb, cfg.full_color_space)
                 ovr_rgh = self._u((nw, n_ovr, 1), max(0.05, 0.40 - rj), min(0.95, 0.40 + rj), rng)
                 mat[:, self._override_mask, :] = torch.cat([ovr_rgb, ovr_rgh], dim=-1)
             self.link_mat_dr[w_idx] = mat

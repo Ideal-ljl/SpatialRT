@@ -356,8 +356,8 @@ class MetalGBufferSplitSpaceSensor(GBufferSplitSpaceSensor):
         self.v_link = _np_array(md["v_link"], np.int32)
         self.tris = _np_array(md["tris"], np.int32)
         self.bg_indices = np.zeros((self.max_envs,), dtype=np.int32)
-        self.out_rgb_u8_np = np.empty((self.max_envs, self.H, self.W, 3), dtype=np.uint8)
-        self.out_rgbd_np = np.empty((self.max_envs, self.H, self.W, 4), dtype=np.float16)
+        self.out_rgb_u8_np = _aligned_array((self.max_envs, self.H, self.W, 3), np.uint8)
+        self.out_rgbd_np = _aligned_array((self.max_envs, self.H, self.W, 4), np.float16)
 
     def render(
         self,

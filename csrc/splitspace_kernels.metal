@@ -9,6 +9,7 @@ using namespace metal;
 
 constant int TILE_SZ = 16;
 constant int MAX_TILE_TRIS = 4096;
+constant float NEAR_CLIP_CM = 1.2f;
 
 struct alignas(16) SpatialRTCam {
     float eye[3];
@@ -25,6 +26,8 @@ struct alignas(16) SpatialRTCam {
 };
 
 struct SpatialRTProjVert {
+    // Below the near plane sx/sy hold homogeneous screen numerators (screen * z).
+    // This retains camera-space information even for z <= 0, without a larger ABI.
     float sx;
     float sy;
     float inv_z;
@@ -37,6 +40,46 @@ struct SpatialRTProjVert {
 
 static_assert(sizeof(SpatialRTCam) == 80, "C ABI camera layout must stay 80 bytes");
 static_assert(sizeof(SpatialRTProjVert) == 32, "Projected vertex layout must stay 32 bytes");
+
+static inline SpatialRTProjVert near_intersection(SpatialRTProjVert a, SpatialRTProjVert b) {
+    // Canonical edge order makes adjacent triangles compute the same intersection.
+    if (a.z_cm > b.z_cm) { const SpatialRTProjVert tmp = a; a = b; b = tmp; }
+    if (b.z_cm == NEAR_CLIP_CM) return b;
+    const float t = (NEAR_CLIP_CM - a.z_cm) / (b.z_cm - a.z_cm);
+    const float bx = b.sx * b.z_cm, by = b.sy * b.z_cm;
+    SpatialRTProjVert v;
+    v.z_cm = NEAR_CLIP_CM;
+    v.inv_z = 1.0f / NEAR_CLIP_CM;
+    v.sx = (a.sx + t * (bx - a.sx)) * v.inv_z;
+    v.sy = (a.sy + t * (by - a.sy)) * v.inv_z;
+    v.r = a.r + t * (b.r - a.r);
+    v.g = a.g + t * (b.g - a.g);
+    v.b = a.b + t * (b.b - a.b);
+    v.pad = (a.pad < -1.5f && b.pad < -1.5f) ? -2.0f : 0.0f;
+    return v;
+}
+
+static inline int clip_near_triangle(
+    SpatialRTProjVert a, SpatialRTProjVert b, SpatialRTProjVert c,
+    thread SpatialRTProjVert* polygon) {
+    if (a.z_cm >= NEAR_CLIP_CM && b.z_cm >= NEAR_CLIP_CM && c.z_cm >= NEAR_CLIP_CM) {
+        polygon[0] = a; polygon[1] = b; polygon[2] = c;
+        return 3;
+    }
+    const SpatialRTProjVert input[3] = {a, b, c};
+    SpatialRTProjVert previous = c;
+    bool was_inside = previous.z_cm >= NEAR_CLIP_CM;
+    int count = 0;
+    for (int i = 0; i < 3; ++i) {
+        const SpatialRTProjVert current = input[i];
+        const bool inside = current.z_cm >= NEAR_CLIP_CM;
+        if (inside != was_inside) polygon[count++] = near_intersection(previous, current);
+        if (inside) polygon[count++] = current;
+        previous = current;
+        was_inside = inside;
+    }
+    return count;
+}
 
 struct SharedTri {
     float x0, y0, z0, r0, g0, b0;
@@ -56,11 +99,16 @@ static inline float3 safe_normalize(float3 v) {
     return v * rsqrt(max(dot(v, v), 1e-12f));
 }
 
+static inline float linear_to_srgb(float x) {
+    x = saturate(x);
+    return x <= 0.0031308f ? 12.92f * x : 1.055f * pow(x, 1.0f / 2.4f) - 0.055f;
+}
+
 static inline float aces_tonemap_srgb(float x, float exp_scale) {
     x = max(x * exp_scale, 0.0f);
     const float num = x * (2.51f * x + 0.03f);
     const float den = x * (2.43f * x + 0.59f) + 0.14f;
-    return pow(clamp(num / den, 0.0f, 1.0f), 1.0f / 2.2f);
+    return linear_to_srgb(clamp(num / den, 0.0f, 1.0f));
 }
 
 kernel void spatialrt_build_cameras(
@@ -135,15 +183,15 @@ kernel void spatialrt_project_and_shade_verts(
 
     SpatialRTProjVert pv;
     pv.z_cm = z_cm;
-    if (z_cm > 1.2f) {
+    if (z_cm >= NEAR_CLIP_CM) {
         const float inv_z = 1.0f / z_cm;
         pv.inv_z = inv_z;
         pv.sx = 0.5f * float(W) + cam.focal * dot(rel, right) * inv_z;
         pv.sy = 0.5f * float(H) - cam.focal * dot(rel, up) * inv_z;
     } else {
         pv.inv_z = 0.0f;
-        pv.sx = -1e5f;
-        pv.sy = -1e5f;
+        pv.sx = 0.5f * float(W) * z_cm + cam.focal * dot(rel, right);
+        pv.sy = 0.5f * float(H) * z_cm - cam.focal * dot(rel, up);
     }
 
     const float3 v_dir = safe_normalize(-rel);
@@ -203,30 +251,32 @@ kernel void spatialrt_bin_triangles(
     const int cam_i = (int)pos.y;
     if (tid >= T || cam_i >= N_cams) return;
     const device SpatialRTProjVert* pv = pv_all + (ulong)cam_i * V;
-    const SpatialRTProjVert v0 = pv[tris[tid * 3]];
-    const SpatialRTProjVert v1 = pv[tris[tid * 3 + 1]];
-    const SpatialRTProjVert v2 = pv[tris[tid * 3 + 2]];
-    if (v0.z_cm <= 1.2f || v1.z_cm <= 1.2f || v2.z_cm <= 1.2f) return;
+    SpatialRTProjVert polygon[4];
+    const int count = clip_near_triangle(pv[tris[tid * 3]], pv[tris[tid * 3 + 1]],
+        pv[tris[tid * 3 + 2]], polygon);
+    for (int piece = 0; piece < count - 2; ++piece) {
+        const SpatialRTProjVert v0 = polygon[0], v1 = polygon[piece + 1], v2 = polygon[piece + 2];
+        const float area = (v1.sx - v0.sx) * (v2.sy - v0.sy) - (v1.sy - v0.sy) * (v2.sx - v0.sx);
+        if (fabs(area) < 1e-4f) continue;
+        const float min_x = min(v0.sx, min(v1.sx, v2.sx));
+        const float max_x = max(v0.sx, max(v1.sx, v2.sx));
+        const float min_y = min(v0.sy, min(v1.sy, v2.sy));
+        const float max_y = max(v0.sy, max(v1.sy, v2.sy));
+        if (max_x < 0.0f || min_x >= float(W) || max_y < 0.0f || min_y >= float(H)) continue;
 
-    const float area = (v1.sx - v0.sx) * (v2.sy - v0.sy) - (v1.sy - v0.sy) * (v2.sx - v0.sx);
-    if (fabs(area) < 1e-4f) return;
-    const float min_x = min(v0.sx, min(v1.sx, v2.sx));
-    const float max_x = max(v0.sx, max(v1.sx, v2.sx));
-    const float min_y = min(v0.sy, min(v1.sy, v2.sy));
-    const float max_y = max(v0.sy, max(v1.sy, v2.sy));
-    if (max_x < 0.0f || min_x >= float(W) || max_y < 0.0f || min_y >= float(H)) return;
-
-    const int tx0 = max(0, int(floor(min_x)) / TILE_SZ);
-    const int tx1 = min(tiles_x - 1, int(floor(max_x)) / TILE_SZ);
-    const int ty0 = max(0, int(floor(min_y)) / TILE_SZ);
-    const int ty1 = min(tiles_y - 1, int(floor(max_y)) / TILE_SZ);
-    const int num_tiles = tiles_x * tiles_y;
-    const ulong env_tile_base = (ulong)cam_i * num_tiles;
-    for (int ty = ty0; ty <= ty1; ++ty) {
-        for (int tx = tx0; tx <= tx1; ++tx) {
-            const ulong flat_tile = env_tile_base + ty * tiles_x + tx;
-            const int slot = atomic_fetch_add_explicit(&tile_counts[flat_tile], 1, memory_order_relaxed);
-            if (slot < MAX_TILE_TRIS) tile_lists[flat_tile * MAX_TILE_TRIS + slot] = tid;
+        const int tx0 = int(floor(max(0.0f, min_x))) / TILE_SZ;
+        const int tx1 = int(floor(min(float(W - 1), max_x))) / TILE_SZ;
+        const int ty0 = int(floor(max(0.0f, min_y))) / TILE_SZ;
+        const int ty1 = int(floor(min(float(H - 1), max_y))) / TILE_SZ;
+        const int num_tiles = tiles_x * tiles_y;
+        const ulong env_tile_base = (ulong)cam_i * num_tiles;
+        for (int ty = ty0; ty <= ty1; ++ty) {
+            for (int tx = tx0; tx <= tx1; ++tx) {
+                const ulong flat_tile = env_tile_base + ty * tiles_x + tx;
+                const int slot = atomic_fetch_add_explicit(&tile_counts[flat_tile], 1, memory_order_relaxed);
+                // Low bit selects the second triangle of a clipped quad.
+                if (slot < MAX_TILE_TRIS) tile_lists[flat_tile * MAX_TILE_TRIS + slot] = tid * 2 + piece;
+            }
         }
     }
 }
@@ -303,10 +353,17 @@ static inline void composite_dynamic_tiles(
     for (int base = 0; base < count; base += 32) {
         const int chunk = min(32, count - base);
         if (lin_tid < chunk) {
-            const int tri_id = tile_lists[flat_tile * MAX_TILE_TRIS + base + lin_tid];
+            const int entry = tile_lists[flat_tile * MAX_TILE_TRIS + base + lin_tid];
+            const int tri_id = entry >> 1;
             SpatialRTProjVert a = pv[tris[tri_id * 3]];
             SpatialRTProjVert b = pv[tris[tri_id * 3 + 1]];
             SpatialRTProjVert c = pv[tris[tri_id * 3 + 2]];
+            if (a.z_cm < NEAR_CLIP_CM || b.z_cm < NEAR_CLIP_CM || c.z_cm < NEAR_CLIP_CM) {
+                SpatialRTProjVert polygon[4];
+                clip_near_triangle(a, b, c, polygon);
+                const int piece = entry & 1;
+                a = polygon[0]; b = polygon[piece + 1]; c = polygon[piece + 2];
+            }
             float area = (b.sx - a.sx) * (c.sy - a.sy) - (b.sy - a.sy) * (c.sx - a.sx);
             if (area < 0.0f) {
                 const SpatialRTProjVert tmp = b; b = c; c = tmp;
@@ -336,9 +393,14 @@ static inline void composite_dynamic_tiles(
                         const float z_cm = 1.0f / iz;
                         if (z_cm < best_z) {
                             best_z = z_cm;
-                            best_r = w0 * t.r0 + w1 * t.r1 + w2 * t.r2;
-                            best_g = w0 * t.g0 + w1 * t.g1 + w2 * t.g2;
-                            best_b = w0 * t.b0 + w1 * t.b1 + w2 * t.b2;
+                            // Vertex attributes vary on the surface, not affinely on screen.
+                            // Use the same reciprocal-depth correction as the depth buffer.
+                            const float u0 = w0 * t.z0 * z_cm;
+                            const float u1 = w1 * t.z1 * z_cm;
+                            const float u2 = w2 * t.z2 * z_cm;
+                            best_r = u0 * t.r0 + u1 * t.r1 + u2 * t.r2;
+                            best_g = u0 * t.g0 + u1 * t.g1 + u2 * t.g2;
+                            best_b = u0 * t.b0 + u1 * t.b1 + u2 * t.b2;
                             best_mat = t.mat;
                         }
                     }

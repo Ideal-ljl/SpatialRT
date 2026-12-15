@@ -26,6 +26,7 @@ import torch
 
 import tempfile
 from ..baker.mesh_baker import bake_capsule_from_mesh_gpu
+from ..ops.color import srgb_to_linear
 from ..ops.splitspace import DynamicMeshRegistry, SplitSpaceCameraCfg as RoboLabCameraCfg, SplitSpaceSensor as RoboLabCudaCamera
 
 
@@ -493,7 +494,7 @@ def _inspect_material_props(mat, fallback_prim_path: str, UsdShade) -> tuple[tup
                 raw_rgb = tp[0]
                 fg = raw_rgb[(raw_rgb.sum(axis=-1) > 0.10) & (raw_rgb.sum(axis=-1) < 2.92)]
                 m_srgb = fg.mean(axis=0) if len(fg) > 32 else raw_rgb.reshape(-1, 3).mean(axis=0)
-                m_lin = np.power(np.clip(m_srgb, 0.0, 1.0), 2.2)
+                m_lin = srgb_to_linear(m_srgb)
                 lin_rgb = (float(m_lin[0]), float(m_lin[1]), float(m_lin[2]))
         if lin_rgb is None:
             if "banana" in p_low:
@@ -1162,7 +1163,7 @@ def attach_spatialrt_to_robolab_env(
                         uv_c = None
                     if uv_c is not None:
                         srgb_c = _sample_uv_bilinear_srgb(tex_pair, uv_c)
-                        v_rgb = np.power(np.clip(srgb_c, 0.0, 1.0), 2.2).astype(np.float32)
+                        v_rgb = srgb_to_linear(srgb_c)
                 if v_rgb is None:
                     v_rgb = np.repeat(face_rgb[tri_orig_face], 3, axis=0)
                 v_rgh = np.repeat(face_rgh[tri_orig_face], 3, axis=0)
@@ -1182,7 +1183,7 @@ def attach_spatialrt_to_robolab_env(
                 t_grp = np.zeros((len(f_arr),), dtype=np.int32)
                 if st_uv is not None and tex_pair is not None and len(st_uv) == len(pts_np):
                     srgb_c = _sample_uv_bilinear_srgb(tex_pair, st_uv)
-                    v_rgb = np.power(np.clip(srgb_c, 0.0, 1.0), 2.2).astype(np.float32)
+                    v_rgb = srgb_to_linear(srgb_c)
                 else:
                     v_rgb = np.tile(np.array(base_rgb, dtype=np.float32), (len(v_loc), 1))
                 v_rgh = np.full((len(v_loc),), float(base_rough), dtype=np.float32)
@@ -1275,7 +1276,7 @@ def attach_spatialrt_to_robolab_env(
             else:
                 l_budget = min(2200, budget_per_link)
             vv, ff, cc, rr, nn = _decimate_by_group(vv, ff, cc, rr, nn, gg, l_budget)
-            dyn_reg.add_link_mesh(vv, ff, vertex_colors_rgb=cc, vertex_normals_m=nn, vertex_roughness=rr, name=bname)
+            dyn_reg.add_link_mesh(vv, ff, vertex_colors_rgb=cc, vertex_normals_m=nn, vertex_roughness=rr, name=bname, color_space="linear")
         else:
             dyn_reg.add_box_link((0.001, 0.001, 0.001), name=bname)
 
@@ -1294,7 +1295,7 @@ def attach_spatialrt_to_robolab_env(
             else:
                 o_budget = min(6500, max(240, budget_per_link * 2))
             vv, ff, cc, rr, nn = _decimate_by_group(vv, ff, cc, rr, nn, gg, o_budget)
-            dyn_reg.add_link_mesh(vv, ff, vertex_colors_rgb=cc, vertex_normals_m=nn, vertex_roughness=rr, name=obj_k)
+            dyn_reg.add_link_mesh(vv, ff, vertex_colors_rgb=cc, vertex_normals_m=nn, vertex_roughness=rr, name=obj_k, color_space="linear")
         else:
             dyn_reg.add_box_link((0.05, 0.05, 0.05), color_rgb=(0.9, 0.4, 0.2), name=obj_k)
 
@@ -1308,7 +1309,7 @@ def attach_spatialrt_to_robolab_env(
         f_gg = np.concatenate(fix_acc["g"], axis=0)
         fix_budget = max(len(f_ff), 4096) if np.any(f_rr < -1.5) else max(800, budget_per_link)
         f_vv, f_ff, f_cc, f_rr, f_nn = _decimate_by_group(f_vv, f_ff, f_cc, f_rr, f_nn, f_gg, fix_budget)
-        dyn_reg.add_link_mesh(f_vv, f_ff, vertex_colors_rgb=f_cc, vertex_normals_m=f_nn, vertex_roughness=f_rr, name="__static_workcell_fixtures__")
+        dyn_reg.add_link_mesh(f_vv, f_ff, vertex_colors_rgb=f_cc, vertex_normals_m=f_nn, vertex_roughness=f_rr, name="__static_workcell_fixtures__", color_space="linear")
         has_static_fixture_link = True
 
     # Pure RoboLab Auto-USD Backdrop Capsule (`P = 1` single centered studio probe -> 0% multi-probe ghosting!)
@@ -1344,7 +1345,7 @@ def attach_spatialrt_to_robolab_env(
         sv_all = np.concatenate(static_verts, axis=0)
         sf_all = np.concatenate(static_tris, axis=0)
         sc_all = np.concatenate(static_tri_cols, axis=0)
-        sig = hashlib.sha256(sv_all.tobytes()[:4096] + str(sv_all.shape).encode() + b"v22_p1_enclosed").hexdigest()[:10]
+        sig = hashlib.sha256(sv_all.tobytes()[:4096] + str(sv_all.shape).encode() + sc_all.tobytes() + b"v23_srgb_contract").hexdigest()[:10]
         capsule_path = cdir / f"autobaked_spatialrt_robolab_{sig}.npz"
         if not Path(capsule_path).exists():
             # Single clean studio backdrop probe (`P = 1`): 0 multi-probe alpha blending, 0 baked foreground objects!
@@ -1355,6 +1356,7 @@ def attach_spatialrt_to_robolab_env(
                 probe_positions_m=probes,
                 out_capsule_path=capsule_path,
                 tri_colors_rgb=sc_all,
+                color_space="linear",
                 face_res=192,
                 esdf_res_m=0.20,
                 device=str(env.device),

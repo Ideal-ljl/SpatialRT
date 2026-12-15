@@ -135,10 +135,9 @@ def extract_mujoco_dynamic_meshes(
 
             if gv is not None and gf is not None and len(gv) > 0 and len(gf) > 0:
                 gv_body = gv @ grot.T + gpos
-                lin_c = np.power(np.clip(np.asarray(rgba[:3], dtype=np.float32), 0.0, 1.0), 2.2)
                 v_parts.append(gv_body)
                 f_parts.append(gf + v_off)
-                c_parts.append(np.tile(lin_c, (len(gv_body), 1)))
+                c_parts.append(np.tile(np.asarray(rgba[:3], dtype=np.float32), (len(gv_body), 1)))
                 v_off += len(gv_body)
 
         if v_parts:
@@ -147,6 +146,7 @@ def extract_mujoco_dynamic_meshes(
                 np.concatenate(f_parts, axis=0),
                 vertex_colors_rgb=np.concatenate(c_parts, axis=0),
                 name=bname,
+                color_space="srgb",
             )
         else:
             reg.add_box_link((0.001, 0.001, 0.001), name=bname)

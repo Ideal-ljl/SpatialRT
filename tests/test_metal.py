@@ -4,10 +4,13 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import math
 import platform
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -112,6 +115,106 @@ class TestMetalSplitSpace(unittest.TestCase):
         self.assertEqual(rgb.dtype, torch.uint8)
         self.assertEqual(tuple(rgb.shape), (2, 32, 32, 3))
         sensor.close()
+
+    def test_dynamic_lightfield_batch_modes_and_inplace_updates(self) -> None:
+        reg = DynamicMeshRegistry()
+        reg.add_box_link((0.2, 0.2, 0.2), color_rgb=(0.9, 0.1, 0.1))
+        # Non-page-sized frames exercise padded no-copy output and smaller views.
+        sensor = spatialrt.SplitSpaceSensor(
+            SplitSpaceCameraCfg(self.capsule_path, width=33, height=19, cams_per_world=2),
+            num_envs=4, device="metal", dynamic_meshes=reg,
+        )
+        self.addCleanup(sensor.close)
+        cams = np.zeros((4, 6), dtype=np.float32)
+        poses = np.zeros((2, 1, 7), dtype=np.float32)
+        poses[..., 0] = 200.0
+        poses[..., 6] = 1.0
+        for n in (1, 4, 2, 3, 1, 4):
+            for rgbd in (True, False, True):
+                with self.subTest(n=n, rgbd=rgbd):
+                    poses[..., 0] = 200.0
+                    cams[:, 0] = 0.0
+                    frame = sensor.render_raw_metal(cams[:n], poses[:(n + 1) // 2], rgbd=rgbd)
+                    self.assertEqual(tuple(frame.shape), (n, 19, 33, 4 if rgbd else 3))
+                    expected = frame.clone()
+                    poses[..., 0] = 400.0
+                    moved = sensor.render_raw_metal(cams[:n], poses[:(n + 1) // 2], rgbd=rgbd)
+                    self.assertFalse(torch.equal(expected, moved))
+                    if rgbd:
+                        self.assertAlmostEqual(float(moved[0, 9, 16, 3]), 3.9, delta=0.02)
+                    cams[:, 0] = 100.0
+                    shifted = sensor.render_raw_metal(cams[:n], poses[:(n + 1) // 2], rgbd=rgbd)
+                    if rgbd:
+                        self.assertAlmostEqual(float(shifted[0, 9, 16, 3]), 2.9, delta=0.02)
+        # Scene arrays must not become stale merely because their pointers match.
+        sensor.probes_rgb[:] = (220, 20, 50)
+        sensor.probes_rad[:] = 700.0
+        poses[..., 0] = 100000.0
+        cams[:] = 0.0
+        frame = sensor.render_raw_metal(cams, poses)
+        self.assertAlmostEqual(float(frame[0, 9, 16, 3]), 7.0, delta=0.02)
+        self.assertGreater(float(frame[0, 9, 16, 0]), float(frame[0, 9, 16, 2]))
+        # Switch through the static path and back without retaining stale tiles.
+        sensor.render_raw_metal(cams)
+        poses[..., 0] = 200.0
+        frame = sensor.render_raw_metal(cams, poses)
+        self.assertAlmostEqual(float(frame[0, 9, 16, 3]), 1.9, delta=0.02)
+
+    def test_gbuffer_reuse_background_updates_and_copy_fallback(self) -> None:
+        reg = DynamicMeshRegistry()
+        reg.add_box_link((0.2, 0.2, 0.2), color_rgb=(0.9, 0.1, 0.1))
+        bg_rgb = np.zeros((2, 19, 33, 3), dtype=np.uint8)
+        bg_rgb[0] = (64, 128, 192)
+        bg_rgb[1] = (192, 128, 64)
+        bg_depth = np.full((2, 19, 33), 500.0, dtype=np.float32)
+        sensor = spatialrt.GBufferSplitSpaceSensor(reg, bg_rgb, bg_depth, 4, device="metal", cams_per_world=2)
+        self.addCleanup(sensor.close)
+        cams = np.zeros((4, 6), dtype=np.float32)
+        poses = np.zeros((2, 1, 7), dtype=np.float32)
+        poses[..., 0] = 200.0
+        poses[..., 6] = 1.0
+        indices = np.array([0, 1, 0, 1], dtype=np.int32)
+        for n in (1, 4, 2, 3, 4):
+            for rgbd in (True, False, True):
+                with self.subTest(n=n, rgbd=rgbd):
+                    frame = sensor.render(poses[:(n + 1) // 2], cams[:n], indices[:n], rgbd=rgbd)
+                    expected = frame.clone()
+                    indices[:] = 1 - indices
+                    changed = sensor.render(poses[:(n + 1) // 2], cams[:n], indices[:n], rgbd=rgbd)
+                    self.assertFalse(torch.equal(expected[:, 0, 0], changed[:, 0, 0]))
+                    if rgbd:
+                        self.assertAlmostEqual(float(changed[0, 9, 16, 3]), 1.9, delta=0.02)
+        sensor.bg_rgb[:] = (20, 230, 40)
+        sensor.bg_depth[:] = 650.0
+        poses[..., 0] = 100000.0
+        frame = sensor.render(poses, cams, indices).clone()
+        self.assertAlmostEqual(float(frame[0, 0, 0, 3]), 6.5, delta=0.02)
+        self.assertGreater(float(frame[0, 0, 0, 1]), float(frame[0, 0, 0, 0]))
+
+        # Retain the old allocations until the native bindings are replaced.
+        aligned_rgbd, aligned_rgb = sensor.out_rgbd_np, sensor.out_rgb_u8_np
+        expected_rgb = sensor.render(poses, cams, indices, rgbd=False).clone()
+        for attr, original in (("out_rgbd_np", aligned_rgbd), ("out_rgb_u8_np", aligned_rgb)):
+            storage = np.empty(original.size + 1, dtype=original.dtype)
+            unaligned = storage[1:].reshape(original.shape)
+            self.assertNotEqual(unaligned.ctypes.data % 4096, 0)
+            setattr(sensor, attr, unaligned)
+        torch.testing.assert_close(sensor.render(poses, cams, indices), frame, rtol=0, atol=0)
+        torch.testing.assert_close(sensor.render(poses, cams, indices, rgbd=False), expected_rgb, rtol=0, atol=0)
+
+    def test_cli_smoke_metal_and_auto_without_cuda(self) -> None:
+        from spatialrt.cli import main
+
+        for device in ("metal", "auto"):
+            with self.subTest(device=device), contextlib.redirect_stdout(io.StringIO()) as output:
+                with patch("torch.cuda.get_device_name", side_effect=AssertionError("CUDA used on Metal")), \
+                     patch("torch.cuda.synchronize", side_effect=AssertionError("CUDA used on Metal")), \
+                     patch("torch.cuda.max_memory_allocated", side_effect=AssertionError("CUDA used on Metal")), \
+                     patch("sys.argv", ["spatialrt", "smoke-test", "--device", device, "--num-envs", "2",
+                                        "--capsule", str(self.capsule_path)]):
+                    self.assertEqual(main(), 0)
+                self.assertIn("FPS/GPU", output.getvalue())
+                self.assertIn("Metal recommended working set", output.getvalue())
 
     def test_mujoco_cpu_batch_and_physics_step(self) -> None:
         import mujoco

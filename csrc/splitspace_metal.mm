@@ -16,6 +16,14 @@
 
 static constexpr uint kTileSize = 16;
 
+// Each renderer owns one high-water-mark allocation per input/scratch role.
+// Inputs are refreshed even when their addresses stay unchanged: callers may
+// edit meshes, backgrounds, poses, and camera arrays in place between frames.
+enum BufferSlot : NSUInteger {
+    VPos, VNrm, VCol, VLink, Tris, Scene0, Scene1, Scene2,
+    Poses, CamDeg, BgIndices, Cams, ProjVerts, TileCounts, TileLists, BufferCount
+};
+
 @interface SpatialRTMetalImpl : NSObject {
 @private
     id<MTLDevice> _device;
@@ -40,6 +48,9 @@ static constexpr uint kTileSize = 16;
     const void* _staticProbesRadSource;
     const void* _staticOutputSource;
     int _staticP, _staticS, _staticN, _staticW, _staticH, _staticMode;
+    id<MTLBuffer> _dynamicBuffers[BufferCount];
+    id<MTLBuffer> _dynamicOutputs[2];
+    const void* _dynamicOutputSources[2];
     NSString* _deviceName;
     std::string _lastError;
     double _lastGpuTimeMs;
@@ -178,6 +189,40 @@ static constexpr uint kTileSize = 16;
     id<MTLBuffer> buffer = [_device newBufferWithLength:actualLength options:MTLResourceStorageModeShared];
     if (buffer && bytes && length) {
         std::memcpy(buffer.contents, bytes, length);
+    }
+    return buffer;
+}
+
+- (id<MTLBuffer>)persistentBuffer:(BufferSlot)slot bytes:(const void*)bytes length:(size_t)length {
+    const size_t capacity = std::max<size_t>(length, 1);
+    if (!_dynamicBuffers[slot] || _dynamicBuffers[slot].length < capacity) {
+        _dynamicBuffers[slot] = [_device newBufferWithLength:capacity options:MTLResourceStorageModeShared];
+    }
+    id<MTLBuffer> buffer = _dynamicBuffers[slot];
+    if (buffer && bytes && length) {
+        std::memcpy(buffer.contents, bytes, length);
+    }
+    return buffer;
+}
+
+- (id<MTLBuffer>)persistentOutput:(void*)destination length:(size_t)length mode:(int)mode {
+    const int slot = mode == 0 ? 0 : 1;
+    id<MTLBuffer> buffer = _dynamicOutputs[slot];
+    if (!buffer || _dynamicOutputSources[slot] != destination || buffer.length < length) {
+        buffer = nil;
+        const size_t page = (size_t)getpagesize();
+        // The Python sensors provide page-aligned, page-padded storage that
+        // outlives this renderer. Unaligned C ABI callers retain copy-back.
+        if (((uintptr_t)destination % page) == 0) {
+            const size_t paddedLength = (length + page - 1) / page * page;
+            buffer = [_device newBufferWithBytesNoCopy:destination length:paddedLength
+                options:MTLResourceStorageModeShared deallocator:nil];
+        }
+        if (!buffer) {
+            buffer = [_device newBufferWithLength:length options:MTLResourceStorageModeShared];
+        }
+        _dynamicOutputs[slot] = buffer;
+        _dynamicOutputSources[slot] = destination;
     }
     return buffer;
 }
@@ -413,29 +458,36 @@ static constexpr uint kTileSize = 16;
         const int n_worlds = (N_cams + k_cams - 1) / k_cams;
         const size_t out_bytes = mode == 0 ? size_t(N_cams) * H * W * 3 : size_t(N_cams) * H * W * 4 * sizeof(uint16_t);
 
-        id<MTLBuffer> bvPos = [self inputBuffer:v_pos length:size_t(std::max(V, 0)) * 3 * sizeof(float)];
-        id<MTLBuffer> bvNrm = [self inputBuffer:v_nrm length:size_t(std::max(V, 0)) * 3 * sizeof(float)];
-        id<MTLBuffer> bvCol = [self inputBuffer:v_col length:size_t(std::max(V, 0)) * 4 * sizeof(float)];
-        id<MTLBuffer> bvLink = [self inputBuffer:v_link length:size_t(std::max(V, 0)) * sizeof(int)];
-        id<MTLBuffer> bTris = [self inputBuffer:tris length:size_t(std::max(T, 0)) * 3 * sizeof(int)];
-        id<MTLBuffer> bProbesPos = [self inputBuffer:probes_pos_cm length:size_t(P) * 3 * sizeof(float)];
-        id<MTLBuffer> bProbesRGB = [self inputBuffer:probes_rgb length:size_t(P) * 6 * S * S * 3];
-        id<MTLBuffer> bProbesRad = [self inputBuffer:probes_rad_cm length:size_t(P) * 6 * S * S * sizeof(float)];
-        id<MTLBuffer> bPoses = [self inputBuffer:poses length:size_t(n_worlds) * std::max(L, 1) * 7 * sizeof(float)];
-        id<MTLBuffer> bCamDeg = [self inputBuffer:cam_deg length:size_t(N_cams) * 6 * sizeof(float)];
+        id<MTLBuffer> bvPos = [self persistentBuffer:VPos bytes:v_pos length:size_t(std::max(V, 0)) * 3 * sizeof(float)];
+        id<MTLBuffer> bvNrm = [self persistentBuffer:VNrm bytes:v_nrm length:size_t(std::max(V, 0)) * 3 * sizeof(float)];
+        id<MTLBuffer> bvCol = [self persistentBuffer:VCol bytes:v_col length:size_t(std::max(V, 0)) * 4 * sizeof(float)];
+        id<MTLBuffer> bvLink = [self persistentBuffer:VLink bytes:v_link length:size_t(std::max(V, 0)) * sizeof(int)];
+        id<MTLBuffer> bTris = [self persistentBuffer:Tris bytes:tris length:size_t(std::max(T, 0)) * 3 * sizeof(int)];
+        id<MTLBuffer> bProbesPos = [self persistentBuffer:Scene0 bytes:probes_pos_cm length:size_t(P) * 3 * sizeof(float)];
+        id<MTLBuffer> bProbesRGB = [self persistentBuffer:Scene1 bytes:probes_rgb length:size_t(P) * 6 * S * S * 3];
+        id<MTLBuffer> bProbesRad = [self persistentBuffer:Scene2 bytes:probes_rad_cm length:size_t(P) * 6 * S * S * sizeof(float)];
+        id<MTLBuffer> bPoses = [self persistentBuffer:Poses bytes:poses length:size_t(n_worlds) * std::max(L, 1) * 7 * sizeof(float)];
+        id<MTLBuffer> bCamDeg = [self persistentBuffer:CamDeg bytes:cam_deg length:size_t(N_cams) * 6 * sizeof(float)];
         // build_cameras reads one index per camera, including in lightfield mode.
-        id<MTLBuffer> bBgIndices = [_device newBufferWithLength:size_t(N_cams) * sizeof(int) options:MTLResourceStorageModeShared];
-        std::memset(bBgIndices.contents, 0, bBgIndices.length);
-        id<MTLBuffer> bCams = [_device newBufferWithLength:size_t(N_cams) * 80 options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bProjVerts = [_device newBufferWithLength:std::max<size_t>(size_t(N_cams) * V * 32, 1) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bTileCounts = [_device newBufferWithLength:size_t(N_cams) * num_tiles * sizeof(int) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bBgIndices = [self persistentBuffer:BgIndices bytes:nullptr length:size_t(N_cams) * sizeof(int)];
+        id<MTLBuffer> bCams = [self persistentBuffer:Cams bytes:nullptr length:size_t(N_cams) * 80];
+        id<MTLBuffer> bProjVerts = [self persistentBuffer:ProjVerts bytes:nullptr length:size_t(N_cams) * std::max(V, 0) * 32];
+        const size_t tile_count_bytes = size_t(N_cams) * num_tiles * sizeof(int);
+        id<MTLBuffer> bTileCounts = [self persistentBuffer:TileCounts bytes:nullptr length:tile_count_bytes];
         const size_t tile_list_bytes = (V > 0 && T > 0) ? size_t(N_cams) * num_tiles * 4096 * sizeof(int) : 1;
-        id<MTLBuffer> bTileLists = [_device newBufferWithLength:tile_list_bytes options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bOutput = [_device newBufferWithLength:out_bytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bTileLists = [self persistentBuffer:TileLists bytes:nullptr length:tile_list_bytes];
+        id<MTLBuffer> bOutput = [self persistentOutput:out_frames length:out_bytes mode:mode];
+        if (!bvPos || !bvNrm || !bvCol || !bvLink || !bTris || !bProbesPos || !bProbesRGB ||
+            !bProbesRad || !bPoses || !bCamDeg || !bBgIndices || !bCams || !bProjVerts ||
+            !bTileCounts || !bTileLists || !bOutput) {
+            _lastError = "Could not allocate Metal lightfield buffers; reduce the camera batch size.";
+            return 1;
+        }
+        std::memset(bBgIndices.contents, 0, size_t(N_cams) * sizeof(int));
 
         id<MTLCommandBuffer> command = [_queue commandBuffer];
         id<MTLBlitCommandEncoder> blit = [command blitCommandEncoder];
-        [blit fillBuffer:bTileCounts range:NSMakeRange(0, bTileCounts.length) value:0];
+        [blit fillBuffer:bTileCounts range:NSMakeRange(0, tile_count_bytes) value:0];
         [blit endEncoding];
         id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
         [self encodeCommon:encoder vPos:bvPos vNrm:bvNrm vCol:bvCol vLink:bvLink tris:bTris poses:bPoses camDeg:bCamDeg
@@ -506,26 +558,32 @@ static constexpr uint kTileSize = 16;
         const int n_worlds = (N_cams + k_cams - 1) / k_cams;
         const size_t out_bytes = mode == 0 ? size_t(N_cams) * H * W * 3 : size_t(N_cams) * H * W * 4 * sizeof(uint16_t);
 
-        id<MTLBuffer> bvPos = [self inputBuffer:v_pos length:size_t(std::max(V, 0)) * 3 * sizeof(float)];
-        id<MTLBuffer> bvNrm = [self inputBuffer:v_nrm length:size_t(std::max(V, 0)) * 3 * sizeof(float)];
-        id<MTLBuffer> bvCol = [self inputBuffer:v_col length:size_t(std::max(V, 0)) * 4 * sizeof(float)];
-        id<MTLBuffer> bvLink = [self inputBuffer:v_link length:size_t(std::max(V, 0)) * sizeof(int)];
-        id<MTLBuffer> bTris = [self inputBuffer:tris length:size_t(std::max(T, 0)) * 3 * sizeof(int)];
-        id<MTLBuffer> bBgRGB = [self inputBuffer:bg_rgb length:size_t(B_bg) * H * W * 3];
-        id<MTLBuffer> bBgDepth = [self inputBuffer:bg_depth_cm length:size_t(B_bg) * H * W * sizeof(float)];
-        id<MTLBuffer> bPoses = [self inputBuffer:poses length:size_t(n_worlds) * std::max(L, 1) * 7 * sizeof(float)];
-        id<MTLBuffer> bCamDeg = [self inputBuffer:cam_deg length:size_t(N_cams) * 6 * sizeof(float)];
-        id<MTLBuffer> bBgIndices = [self inputBuffer:bg_indices length:size_t(N_cams) * sizeof(int)];
-        id<MTLBuffer> bCams = [_device newBufferWithLength:size_t(N_cams) * 80 options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bProjVerts = [_device newBufferWithLength:std::max<size_t>(size_t(N_cams) * V * 32, 1) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bTileCounts = [_device newBufferWithLength:size_t(N_cams) * num_tiles * sizeof(int) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bvPos = [self persistentBuffer:VPos bytes:v_pos length:size_t(std::max(V, 0)) * 3 * sizeof(float)];
+        id<MTLBuffer> bvNrm = [self persistentBuffer:VNrm bytes:v_nrm length:size_t(std::max(V, 0)) * 3 * sizeof(float)];
+        id<MTLBuffer> bvCol = [self persistentBuffer:VCol bytes:v_col length:size_t(std::max(V, 0)) * 4 * sizeof(float)];
+        id<MTLBuffer> bvLink = [self persistentBuffer:VLink bytes:v_link length:size_t(std::max(V, 0)) * sizeof(int)];
+        id<MTLBuffer> bTris = [self persistentBuffer:Tris bytes:tris length:size_t(std::max(T, 0)) * 3 * sizeof(int)];
+        id<MTLBuffer> bBgRGB = [self persistentBuffer:Scene0 bytes:bg_rgb length:size_t(B_bg) * H * W * 3];
+        id<MTLBuffer> bBgDepth = [self persistentBuffer:Scene1 bytes:bg_depth_cm length:size_t(B_bg) * H * W * sizeof(float)];
+        id<MTLBuffer> bPoses = [self persistentBuffer:Poses bytes:poses length:size_t(n_worlds) * std::max(L, 1) * 7 * sizeof(float)];
+        id<MTLBuffer> bCamDeg = [self persistentBuffer:CamDeg bytes:cam_deg length:size_t(N_cams) * 6 * sizeof(float)];
+        id<MTLBuffer> bBgIndices = [self persistentBuffer:BgIndices bytes:bg_indices length:size_t(N_cams) * sizeof(int)];
+        id<MTLBuffer> bCams = [self persistentBuffer:Cams bytes:nullptr length:size_t(N_cams) * 80];
+        id<MTLBuffer> bProjVerts = [self persistentBuffer:ProjVerts bytes:nullptr length:size_t(N_cams) * std::max(V, 0) * 32];
+        const size_t tile_count_bytes = size_t(N_cams) * num_tiles * sizeof(int);
+        id<MTLBuffer> bTileCounts = [self persistentBuffer:TileCounts bytes:nullptr length:tile_count_bytes];
         const size_t tile_list_bytes = (V > 0 && T > 0) ? size_t(N_cams) * num_tiles * 4096 * sizeof(int) : 1;
-        id<MTLBuffer> bTileLists = [_device newBufferWithLength:tile_list_bytes options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bOutput = [_device newBufferWithLength:out_bytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bTileLists = [self persistentBuffer:TileLists bytes:nullptr length:tile_list_bytes];
+        id<MTLBuffer> bOutput = [self persistentOutput:out_frames length:out_bytes mode:mode];
+        if (!bvPos || !bvNrm || !bvCol || !bvLink || !bTris || !bBgRGB || !bBgDepth ||
+            !bPoses || !bCamDeg || !bBgIndices || !bCams || !bProjVerts || !bTileCounts || !bTileLists || !bOutput) {
+            _lastError = "Could not allocate Metal G-buffer buffers; reduce the camera batch size.";
+            return 1;
+        }
 
         id<MTLCommandBuffer> command = [_queue commandBuffer];
         id<MTLBlitCommandEncoder> blit = [command blitCommandEncoder];
-        [blit fillBuffer:bTileCounts range:NSMakeRange(0, bTileCounts.length) value:0];
+        [blit fillBuffer:bTileCounts range:NSMakeRange(0, tile_count_bytes) value:0];
         [blit endEncoding];
         id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
         [self encodeCommon:encoder vPos:bvPos vNrm:bvNrm vCol:bvCol vLink:bvLink tris:bTris poses:bPoses camDeg:bCamDeg
