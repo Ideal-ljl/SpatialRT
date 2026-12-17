@@ -4,15 +4,21 @@
 
 from __future__ import annotations
 
-# Qualified Instinct SKUs for the standalone Mode-B HIP backend.
+# Supported ROCm device marketing tags for hardware test target auto-selection.
 # Device marketing names are matched as substrings of torch.cuda.get_device_name.
-# Longer/more-specific tags first so e.g. MI210 is not shadowed by MI200.
+# Longer/more-specific tags first so e.g. MI210/MI250X are not shadowed by MI200/MI250.
 HIP_QUALIFIED_DEVICES = (
     ("MI210", "gfx90a"),
-    ("MI200", "gfx90a"),
+    ("MI250X", "gfx90a"),
     ("MI250", "gfx90a"),
+    ("MI200", "gfx90a"),
     ("MI300X", "gfx942"),
+    ("MI300A", "gfx942"),
+    ("MI325X", "gfx942"),
     ("MI300", "gfx942"),
+    ("MI350", "gfx950"),
+    ("Radeon PRO W7900", "gfx1100"),
+    ("Radeon RX 7900", "gfx1100"),
 )
 
 

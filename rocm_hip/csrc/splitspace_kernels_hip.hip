@@ -287,8 +287,8 @@ __global__ void k_bin_triangles(
 }
 
 struct SharedTri {
-    float e0a, e0b, e0c;
-    float e1a, e1b, e1c;
+    float e0a, e0b, cx;
+    float e1a, e1b, cy;
     float z2, dz0, dz1;
     float r2, dr0, dr1;
     float g2, dg0, dg1;
@@ -297,8 +297,8 @@ struct SharedTri {
     int tri_id;
 };
 
-// CUDA v4's pre-normalized edge equations keep the edge tolerance in
-// barycentric units, independent of projected triangle area.
+// Pre-normalized edge equations anchored locally at vertex C (cx, cy) keep
+// tolerances in barycentric units and eliminate screen-origin FP32 cancellation.
 __device__ __forceinline__ SharedTri make_shared_tri(
     const SpatialRTProjVert& a_in, const SpatialRTProjVert& b_in,
     const SpatialRTProjVert& c_in, int tri_id
@@ -315,25 +315,26 @@ __device__ __forceinline__ SharedTri make_shared_tri(
         float inv_a = 1.0f / area;
         st.e0a = -(c.sy - b.sy) * inv_a;
         st.e0b =  (c.sx - b.sx) * inv_a;
-        st.e0c = -(st.e0a * b.sx + st.e0b * b.sy);
+        st.cx  = c.sx;
         st.e1a = -(a.sy - c.sy) * inv_a;
         st.e1b =  (a.sx - c.sx) * inv_a;
-        st.e1c = -(st.e1a * c.sx + st.e1b * c.sy);
+        st.cy  = c.sy;
         st.z2 = c.inv_z; st.dz0 = a.inv_z - c.inv_z; st.dz1 = b.inv_z - c.inv_z;
         st.r2 = c.r; st.dr0 = a.r - c.r; st.dr1 = b.r - c.r;
         st.g2 = c.g; st.dg0 = a.g - c.g; st.dg1 = b.g - c.g;
         st.b2 = c.b; st.db0 = a.b - c.b; st.db1 = b.b - c.b;
         st.mat = (a.pad < -1.5f && b.pad < -1.5f && c.pad < -1.5f) ? -2.0f : 0.0f;
+        st.tri_id = tri_id;
     } else {
-        st.e0a = 0.0f; st.e0b = 0.0f; st.e0c = -1.0f;
-        st.e1a = 0.0f; st.e1b = 0.0f; st.e1c = -1.0f;
+        st.e0a = 0.0f; st.e0b = 0.0f; st.cx = 0.0f;
+        st.e1a = 0.0f; st.e1b = 0.0f; st.cy = 0.0f;
         st.z2 = 0.0f; st.dz0 = 0.0f; st.dz1 = 0.0f;
         st.r2 = 0.0f; st.dr0 = 0.0f; st.dr1 = 0.0f;
         st.g2 = 0.0f; st.dg0 = 0.0f; st.dg1 = 0.0f;
         st.b2 = 0.0f; st.db0 = 0.0f; st.db1 = 0.0f;
         st.mat = 0.0f;
+        st.tri_id = -1;
     }
-    st.tri_id = tri_id;
     return st;
 }
 
@@ -695,10 +696,13 @@ __global__ void k_raster_lightfield_tiles(
             #pragma unroll 4
             for (int k = 0; k < chunk; ++k) {
                 const SharedTri& t = s_tris[k];
-                float w0 = fmaf(t.e0a, sample_x, fmaf(t.e0b, sample_y, t.e0c));
-                if (w0 >= -1e-6f) {
-                    float w1 = fmaf(t.e1a, sample_x, fmaf(t.e1b, sample_y, t.e1c));
-                    if (w1 < -1e-6f || (w0 + w1) > 1.0f + 1e-6f) continue;
+                if (t.tri_id < 0) continue;
+                float dx = sample_x - t.cx;
+                float dy = sample_y - t.cy;
+                float w0 = t.e0a * dx + t.e0b * dy;
+                if (w0 >= -2e-6f) {
+                    float w1 = t.e1a * dx + t.e1b * dy;
+                    if (w1 < -2e-6f || (w0 + w1) > 1.000002f) continue;
                     float iz = fmaf(w0, t.dz0, fmaf(w1, t.dz1, t.z2));
                     if (iz > 1e-6f) {
                         float z_cm = 1.0f / iz;

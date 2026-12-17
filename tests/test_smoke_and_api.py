@@ -4,9 +4,9 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 import tempfile
 import unittest
+from pathlib import Path
 
 import numpy as np
 
@@ -81,18 +81,113 @@ class TestSpatialRTCoreCPU(unittest.TestCase):
         self.assertIn("Copyright 2026 The SpatialRT Team", notice_text)
         self.assertIn("arXiv:2612.14607", notice_text)
 
-        code_suffixes = {".py", ".cu", ".cuh", ".h", ".hpp", ".c", ".cpp", ".cc", ".mm", ".metal", ".inl", ".sh"}
+        code_suffixes = {
+            ".py", ".cu", ".cuh", ".hip", ".h", ".hpp", ".c", ".cpp", ".cc", ".mm", ".metal", ".inl", ".sh"
+        }
         missing: list[str] = []
-        for root_dir in ("spatialrt", "csrc", "ascend_npu", "benchmarks", "examples", "tests"):
+        for root_dir in ("spatialrt", "csrc", "ascend_npu", "rocm_hip", "benchmarks", "examples", "tests"):
             base = repo_root / root_dir
             if not base.exists():
                 continue
             for p in base.rglob("*"):
-                if p.is_file() and p.suffix.lower() in code_suffixes:
+                if p.is_file() and (p.suffix.lower() in code_suffixes or p.name == "CMakeLists.txt"):
                     head = "\n".join(p.read_text(encoding="utf-8", errors="replace").splitlines()[:12])
                     if "Copyright 2026 The SpatialRT Team" not in head:
                         missing.append(str(p.relative_to(repo_root)))
         self.assertEqual(missing, [], f"Source files missing SpatialRT Apache-2.0 copyright header: {missing}")
+
+    def test_high_res_sphere_shared_edge_watertightness(self) -> None:
+        import torch
+
+        cu_text = (Path(spatialrt.__file__).resolve().parents[1] / "csrc" / "splitspace_kernels.cu").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("float dx = sample_x - t.cx;", cu_text)
+        self.assertIn("float dy = sample_y - t.cy;", cu_text)
+
+        if not torch.cuda.is_available():
+            return
+
+        from spatialrt.ops.splitspace import DynamicMeshRegistry, SplitSpaceCameraCfg
+
+        rings, sectors, radius = 24, 32, 0.22
+        verts, tris = [], []
+        for r in range(rings + 1):
+            phi = np.pi * r / rings
+            for s in range(sectors):
+                theta = 2.0 * np.pi * s / sectors
+                nx = float(np.sin(phi) * np.cos(theta))
+                ny = float(np.sin(phi) * np.sin(theta))
+                nz = float(np.cos(phi))
+                verts.append([radius * nx, radius * ny, radius * nz])
+        for r in range(rings):
+            for s in range(sectors):
+                s_next = (s + 1) % sectors
+                i0, i1 = r * sectors + s, r * sectors + s_next
+                i2, i3 = (r + 1) * sectors + s_next, (r + 1) * sectors + s
+                if r != 0:
+                    tris.append([i0, i1, i2])
+                if r != rings - 1:
+                    tris.append([i0, i2, i3])
+
+        reg = DynamicMeshRegistry()
+        reg.add_link_mesh(
+            np.asarray(verts, dtype=np.float32),
+            np.asarray(tris, dtype=np.int32),
+            color_rgb=(0.85, 0.35, 0.2),
+            roughness=-1.0,
+        )
+
+        # Left-handed cm raw pose in bottom-right screen quadrant (large sx, sy away from (0, 0))
+        camera = torch.zeros((1, 6), dtype=torch.float32, device="cuda:0")
+        poses = torch.tensor([[[100.0, 22.0, -22.0, 0.0, 0.0, 0.0, 1.0]]], dtype=torch.float32, device="cuda:0")
+
+        focal = 0.5 * 128 / np.tan(0.5 * np.radians(60.0))
+        yy, xx = np.mgrid[0:128, 0:128]
+        rx = (xx + 0.5 - 64.0) / focal
+        ry = (64.0 - (yy + 0.5)) / focal
+        dirs = np.stack([np.ones_like(rx), rx, ry], axis=-1)
+        dirs /= np.linalg.norm(dirs, axis=-1, keepdims=True)
+        center_m = np.array([1.0, 0.22, -0.22], dtype=np.float64)
+        b_dot = dirs @ center_m
+        disc = b_dot * b_dot - (np.dot(center_m, center_m) - radius * radius)
+        interior = disc > 0.003
+        self.assertGreater(int(interior.sum()), 300)
+
+        # 1) Mode-B spherical light-field path
+        with tempfile.TemporaryDirectory() as td:
+            cap_path = Path(td) / "seam_capsule.npz"
+            SceneCapsule(
+                np.zeros((1, 3), dtype=np.float32),
+                np.full((1, 6, 16, 16, 3), 40, dtype=np.uint8),
+                np.full((1, 6, 16, 16), 500.0, dtype=np.float32),
+            ).save(cap_path)
+            cfg = SplitSpaceCameraCfg(cap_path, width=128, height=128, fov_deg=60.0, offset_pos=(0, 0, 0))
+            sensor = spatialrt.SplitSpaceSensor(cfg, 1, device="cuda:0", dynamic_meshes=reg)
+            try:
+                rgbd_b = sensor.render_raw_cuda(camera, poses, rgbd=True)[0].detach().cpu().float().numpy()
+            finally:
+                if hasattr(sensor, "close"):
+                    sensor.close()
+        self.assertTrue(
+            np.all(rgbd_b[..., 3][interior] < 1.05),
+            f"Mode-B shared-edge seam leak! max interior depth = {rgbd_b[..., 3][interior].max():.4f} m",
+        )
+
+        # 2) Mode-A G-Buffer composition path
+        gb_sensor = spatialrt.GBufferSplitSpaceSensor(
+            reg,
+            np.full((1, 128, 128, 3), 40, dtype=np.uint8),
+            np.full((1, 128, 128), 500.0, dtype=np.float32),
+            1,
+            fov_deg=60.0,
+            device="cuda:0",
+        )
+        rgbd_a = gb_sensor.render(poses, camera, rgbd=True)[0].detach().cpu().float().numpy()
+        self.assertTrue(
+            np.all(rgbd_a[..., 3][interior] < 1.05),
+            f"Mode-A shared-edge seam leak! max interior depth = {rgbd_a[..., 3][interior].max():.4f} m",
+        )
 
 
 if __name__ == "__main__":

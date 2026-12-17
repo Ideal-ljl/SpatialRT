@@ -23,6 +23,7 @@ sys.path.insert(0, str(ROOT / "rocm_hip" / "tests"))
 
 import torch
 from rocm_hip_fixture import resolve_hip_target
+
 from rocm_hip import ensure_spatialrt_hip_lib
 
 
@@ -30,7 +31,6 @@ def make_12_link_proxy(torch_mod, n: int, height: int, width: int, *, device: st
     """Simple articulated box-chain proxy: 12 links, 8 verts / 12 tris per link."""
     links = 12
     verts_per = 8
-    tris_per = 12
     p, s = 16, 192
 
     # Unit box corners in cm, then offset along +X per link.

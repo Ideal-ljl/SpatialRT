@@ -2623,10 +2623,11 @@ __global__ void k_bin_triangles_v4(
     }
 }
 
-// Pre-normalized planes for 1/z and RGB/z; divide only for the winning surface.
+// Pre-normalized planes for 1/z and RGB/z anchored locally at vertex C (cx, cy)
+// to eliminate screen-origin FP32 cancellation along shared edges.
 struct SharedTriV4 {
-    float e0a, e0b, e0c;
-    float e1a, e1b, e1c;
+    float e0a, e0b, cx;
+    float e1a, e1b, cy;
     float z2, dz0, dz1;
     float r2, dr0, dr1;
     float g2, dg0, dg1;
@@ -2638,7 +2639,8 @@ struct SharedTriV4 {
 __device__ __forceinline__ SharedTriV4 make_shared_tri_v4(
     const SpatialRTProjVert& a_in,
     const SpatialRTProjVert& b_in,
-    const SpatialRTProjVert& c_in
+    const SpatialRTProjVert& c_in,
+    int entry = 0
 ) {
     SpatialRTProjVert a = a_in, b = b_in, c = c_in;
     float area = (b.sx - a.sx) * (c.sy - a.sy) - (b.sy - a.sy) * (c.sx - a.sx);
@@ -2648,14 +2650,14 @@ __device__ __forceinline__ SharedTriV4 make_shared_tri_v4(
     }
     SharedTriV4 st;
     if (area > 1e-6f) {
-        float inv_a = 1.0f / area;
+        float inv_a = __frcp_rn(area);
         st.e0a = -(c.sy - b.sy) * inv_a;
         st.e0b =  (c.sx - b.sx) * inv_a;
-        st.e0c = -(st.e0a * b.sx + st.e0b * b.sy);
+        st.cx  = c.sx;
 
         st.e1a = -(a.sy - c.sy) * inv_a;
         st.e1b =  (a.sx - c.sx) * inv_a;
-        st.e1c = -(st.e1a * c.sx + st.e1b * c.sy);
+        st.cy  = c.sy;
 
         st.z2  = c.inv_z;
         st.dz0 = a.inv_z - c.inv_z;
@@ -2674,14 +2676,16 @@ __device__ __forceinline__ SharedTriV4 make_shared_tri_v4(
         st.db1 = b.b * b.inv_z - st.b2;
 
         st.mat = (a.pad < -1.5f && b.pad < -1.5f && c.pad < -1.5f) ? -2.0f : 0.0f;
+        st.entry = entry;
     } else {
-        st.e0a = 0.0f; st.e0b = 0.0f; st.e0c = -1.0f;
-        st.e1a = 0.0f; st.e1b = 0.0f; st.e1c = -1.0f;
+        st.e0a = 0.0f; st.e0b = 0.0f; st.cx = 0.0f;
+        st.e1a = 0.0f; st.e1b = 0.0f; st.cy = 0.0f;
         st.z2 = 0.0f; st.dz0 = 0.0f; st.dz1 = 0.0f;
         st.r2 = 0.0f; st.dr0 = 0.0f; st.dr1 = 0.0f;
         st.g2 = 0.0f; st.dg0 = 0.0f; st.dg1 = 0.0f;
         st.b2 = 0.0f; st.db0 = 0.0f; st.db1 = 0.0f;
         st.mat = 0.0f;
+        st.entry = -1;
     }
     return st;
 }
@@ -2700,9 +2704,7 @@ __device__ __forceinline__ SharedTriV4 load_shared_tri_v4(
         int piece = entry & 1;
         a = polygon[0]; b = polygon[piece + 1]; c = polygon[piece + 2];
     }
-    SharedTriV4 st = make_shared_tri_v4(a, b, c);
-    st.entry = entry;
-    return st;
+    return make_shared_tri_v4(a, b, c, entry);
 }
 
 __device__ __forceinline__ float sample_probe_depth_nn_f16(
@@ -3093,10 +3095,13 @@ __global__ __launch_bounds__(256, HAS_TABLETOP ? 3 : 4) void k_raster_lightfield
                         #pragma unroll 4
                         for (int k = 0; k < chunk; ++k) {
                             const SharedTriV4& t = s_tris[k];
-                            float w0 = fmaf(t.e0a, sample_x, fmaf(t.e0b, sample_y, t.e0c));
-                            if (w0 >= -1e-6f) {
-                                float w1 = fmaf(t.e1a, sample_x, fmaf(t.e1b, sample_y, t.e1c));
-                                if (w1 >= -1e-6f && (w0 + w1) <= 1.0f + 1e-6f) {
+                            if (t.entry < 0) continue;
+                            float dx = sample_x - t.cx;
+                            float dy = sample_y - t.cy;
+                            float w0 = __fadd_rn(__fmul_rn(t.e0a, dx), __fmul_rn(t.e0b, dy));
+                            if (w0 >= -2e-6f) {
+                                float w1 = __fadd_rn(__fmul_rn(t.e1a, dx), __fmul_rn(t.e1b, dy));
+                                if (w1 >= -2e-6f && (w0 + w1) <= 1.000002f) {
                                     float iz = fmaf(w0, t.dz0, fmaf(w1, t.dz1, t.z2));
                                     if (iz > 1e-6f && prefer_dynamic_depth<true>(iz, best_inv_z, t.entry, best_entry, background_inv_z)) {
                                         best_inv_z = iz;
@@ -3472,10 +3477,13 @@ __global__ void k_raster_gbuffer_v4(
                 #pragma unroll 4
                 for (int k = 0; k < chunk; ++k) {
                     const SharedTriV4& t = s_tris[k];
-                    float w0 = fmaf(t.e0a, sample_x, fmaf(t.e0b, sample_y, t.e0c));
-                    if (w0 >= -1e-6f) {
-                        float w1 = fmaf(t.e1a, sample_x, fmaf(t.e1b, sample_y, t.e1c));
-                        if (w1 >= -1e-6f && (w0 + w1) <= 1.0f + 1e-6f) {
+                    if (t.entry < 0) continue;
+                    float dx = sample_x - t.cx;
+                    float dy = sample_y - t.cy;
+                    float w0 = __fadd_rn(__fmul_rn(t.e0a, dx), __fmul_rn(t.e0b, dy));
+                    if (w0 >= -2e-6f) {
+                        float w1 = __fadd_rn(__fmul_rn(t.e1a, dx), __fmul_rn(t.e1b, dy));
+                        if (w1 >= -2e-6f && (w0 + w1) <= 1.000002f) {
                             float iz = fmaf(w0, t.dz0, fmaf(w1, t.dz1, t.z2));
                             if (iz > 1e-6f && prefer_dynamic_depth<true>(iz, best_inv_z, t.entry, best_entry, background_inv_z)) {
                                 best_inv_z = iz;

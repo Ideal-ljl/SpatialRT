@@ -53,6 +53,6 @@ From `stability_28400f3.json`:
 
 All outputs finite.
 
-## Earlier review artifacts (still valid context)
+## Visual sanity artifacts
 
-Visual RGB/Depth previews and the original checklist responses under this directory (`preview_*.png`, prior `stability.json` with QUAL=1) were collected on the MI300X review path leading into this tip. The numbers above supersede prior production FPS claims for **HEAD=`28400f3`**.
+Visual RGB/Depth previews under this directory (`preview_rgb.png`, `preview_depth.png`, `preview_*_x4.png`, and `preview_stats.json`) were collected on the MI300X review path. The `*_28400f3.*` records above are the authoritative production evidence for **HEAD=`28400f3`**.

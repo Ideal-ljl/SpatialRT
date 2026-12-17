@@ -155,3 +155,27 @@ def test_readme_has_bounded_support_matrix_and_limitations() -> None:
     assert "all AMD" not in readme
     assert "CUDA-equivalent" not in readme
     assert "preserves the current" not in readme
+
+
+def test_shared_tri_uses_vertex_anchored_local_coordinates_and_sku_table() -> None:
+    kernel = _text("csrc/splitspace_kernels_hip.hip")
+    assert "float dx = sample_x - t.cx;" in kernel
+    assert "float dy = sample_y - t.cy;" in kernel
+    assert "e0c" not in kernel
+    assert "e1c" not in kernel
+
+    sys.path.insert(0, str(ROCM / "tests"))
+    try:
+        import rocm_hip_fixture
+
+        assert rocm_hip_fixture.resolve_hip_target("AMD Instinct MI210") == ("MI210", "gfx90a")
+        assert rocm_hip_fixture.resolve_hip_target("AMD Instinct MI250X") == ("MI250X", "gfx90a")
+        assert rocm_hip_fixture.resolve_hip_target("AMD Instinct MI300X VF") == ("MI300X", "gfx942")
+        assert rocm_hip_fixture.resolve_hip_target("AMD Instinct MI300A") == ("MI300A", "gfx942")
+        assert rocm_hip_fixture.resolve_hip_target("AMD Instinct MI325X") == ("MI325X", "gfx942")
+        assert rocm_hip_fixture.resolve_hip_target("AMD Radeon RX 7900 XTX") == (
+            "Radeon RX 7900",
+            "gfx1100",
+        )
+    finally:
+        sys.path.remove(str(ROCM / "tests"))

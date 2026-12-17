@@ -19,9 +19,9 @@ sys.path.insert(0, str(ROOT / "rocm_hip" / "tests"))
 import numpy as np
 import torch
 from PIL import Image
+from rocm_hip_fixture import make_workspaces, resolve_hip_target
 
 from rocm_hip import ensure_spatialrt_hip_lib
-from rocm_hip_fixture import make_workspaces, resolve_hip_target
 
 
 def make_preview_scene(height: int, width: int):
