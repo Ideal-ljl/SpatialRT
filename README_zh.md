@@ -23,6 +23,10 @@ SPDX-License-Identifier: Apache-2.0
 
 ## 🔥 最新动态
 
+- [2026/12] 🟥 **正式合入 AMD ROCm/HIP Mode-B 后端（PR #7）—— MI300X 实测 46.46 万 FPS：** 特别感谢社区贡献者 [**@alexhegit**](https://github.com/alexhegit)（[PR #7](https://github.com/xkqin/SpatialRT/pull/7)）在独立目录 [`rocm_hip/`](rocm_hip/README.md) 贡献显式导入的 **AMD ROCm/HIP** Mode-B 后端，对默认 CUDA 构建零侵入！已在 **AMD Instinct MI300X（`gfx942`）** 完成验收（`B=1024`、`128×128` 12 连杆 FP16 RGB-D 标准代理三进程池化中位 **464,610 FPS**；非方形 `160×120` 达 **472,124 FPS**、100 轮显存严格平坦）以及 **MI210（`gfx90a`）**（同 HEAD 对照 **101,006 FPS**），并完整对齐归一化共享边无裂缝光栅与越界零分配校验。欢迎社区参照[新硬件后端适配与验收标准](docs/backend_qualification_guide_zh.md)共同推进 ROCm/HIP 与更多国产/异构芯片向 L2–L4 全量渲染与 RL 闭环演进！
+- [2026/12] 📖 **正式发布官方中英文使用与适配验收指南（GitHub & 官网文档同步上线）：**
+  - **[离线探针采样点构造与高质量烘焙指南](docs/probe_placement_and_baking_guide_zh.md)**（[English](docs/probe_placement_and_baking_guide.md) · [在线文档](https://spatialrt.com/docs/?p=baking-guide-zh)）：系统梳理 7 大常见画质劣化根因、视差比例与奈奎斯特角分辨率公式、三套经生产验证的离线采样点构造算法（桌面 `P=1` + `≤4 cm` 微三角细分、72 栋室内 `3 cm` ESDF + `1.6× Z` 加权 3D FPS、63 条室外大走廊泊松盘 + 零先验网格 `64×64` 深度自动推离）、Off-Probe `PSNR/SSIM` 自动质检门及 AI Coding Agent 即插即用规范模板。
+  - **[新硬件后端适配与验收标准](docs/backend_qualification_guide_zh.md)**（[English](docs/backend_qualification_guide.md) · [在线文档](https://spatialrt.com/docs/?p=qualification-zh)）：明确 L1–L4 分级达标线、Hugging Face 公开场景胶囊与预训练权重拉取清单、三进程池化吞吐/稳定性/CUDA 像素对齐渲染测试协议，以及闭环 RL 训练与视觉因果消融验收标准。
 - [2026/12] 🚀 **CUDA v4 架构升级 —— 通用 6-DoF 提速最高 2.6×、显存最高省 7×（单卡 RTX 4090 跑通 13.1 万动态世界）：** 全面升级通用 6-DoF Mode-B、Mode-A 与 Visual DR 算子，引入 FP16 深度 + `RGBA8` 分层纹理拆分、L2 感知动态分块、GPU 融合位姿/连杆预处理（消除天底万向节死锁）、1D 扁平网格（突破 `65,535` 路并发上限）与共享内存 DR 加速。单张 RTX 4090 实测：`80×80` 6-DoF 达 **279 万 FPS**（**2.63×**），`128×128` 6-DoF 动态 12 连杆达 **93 万 FPS**（**1.70×–1.88×**、临时显存降至 **1/7**，24 GB 单卡直跑 **131,072 并发动态世界**仅占 16.8 GB），Mode-A 达 **289 万 FPS**（**1.41×**），全开 Visual DR 提速 **+43%**，详见[架构文档](docs/architecture.md)。
 - [2026/12] ⚡ **合入社区 PR #5 — CUDA 光场渲染再提速最高 +39%：** 非常感谢社区开发者 [**@TATP-233**](https://github.com/TATP-233) 提交的 [PR #5](https://github.com/xkqin/SpatialRT/pull/5)，通过自适应跨 Tile 探针复用与 `RGBA8` 硬件纹理采样，将 Mode-B 全景光场渲染吞吐进一步提升 **+26%–39%**（单卡 A800 静态冲至 **88.9 万 FPS**）！**热烈欢迎更多社区伙伴积极提交核心算子优化、仿真器适配与新芯片后端 PR！**
 - [2026/12] 🎨 **新增面向 Pixel-E2E 训练的视觉域随机化（`VisualDRCfg`）：** 原生支持 3D 相机内外参、动态物体/桌面材质与光度及 RGB-D 深度传感器噪声随机化，并保留干净几何真值缓冲。默认关闭 `0%` 开销，开启后端到端训练耗时仅增加约 **10%**，详见[视觉域随机化指南](docs/visual_dr.md)。
@@ -38,7 +42,7 @@ SpatialRT 把成千上万个并行世界的物理状态直接变成逼真的 RGB
 
 ## ✨ 亮点
 
-- ⚙️ **没有图形管线（同时支持 NVIDIA CUDA 与华为昇腾 NPU）。** 纯 CUDA C++（`csrc/`）支持无 RT Core 数据中心卡（A100/A800/H100/H800）与 RTX 卡；同时提供完全独立的纯 Ascend C（`dav-c220-vec`）手搓软纹理算子后端（[`ascend_npu/`](ascend_npu/README_zh.md)），原生跑在 **华为昇腾 910B / 910C** 上。
+- ⚙️ **没有图形管线（支持 NVIDIA CUDA、AMD ROCm/HIP 与华为昇腾 NPU）。** 纯 CUDA C++（`csrc/`）支持无 RT Core 数据中心卡（A100/A800/H100/H800）与 RTX 卡；独立 **AMD ROCm/HIP** Mode-B 后端（[`rocm_hip/`](rocm_hip/README.md)）已通过 MI300X 与 MI210 验收；同时提供完全独立的纯 Ascend C（`dav-c220-vec`）手搓软纹理算子后端（[`ascend_npu/`](ascend_npu/README_zh.md)），原生跑在 **华为昇腾 910B / 910C** 上。
 - 🌍 **一个场景，所有世界共用。** 只读的场景胶囊烘焙只要 2 到 6 秒，整张卡上所有环境共享。
 - 📈 **规模。** 单张 24 GB RTX 4090 最高支持 131,072 个 6-DoF 动态机器人并发世界（128×128 动态 93 万 FPS，80×80 6-DoF 279 万 FPS，Mode-A 289 万 FPS）；单张 A800 支持 40,960 个 256×256 关节机器人并发世界；48 张 A800 合计 89.3 万 FPS，弱扩展效率 97.4%。
 - 🔌 **两行接入。** 把 Isaac Lab 或 RoboLab 任务里的 RTX 相机换成 SplitSpace，FP16 RGB-D 一直留在显存里。
@@ -86,6 +90,9 @@ attach_spatialrt_to_robolab_env(env.unwrapped, cams, width=128, height=128)  # 2
 
 ## 📚 文档
 
+- 🧭 [离线探针采样点构造与高质量烘焙指南](docs/probe_placement_and_baking_guide_zh.md)（[English](docs/probe_placement_and_baking_guide.md) · [在线文档](https://spatialrt.com/docs/?p=baking-guide-zh)）
+- ✅ [新硬件后端适配与验收标准](docs/backend_qualification_guide_zh.md)（[English](docs/backend_qualification_guide.md) · [在线文档](https://spatialrt.com/docs/?p=qualification-zh)）
+- 🟥 [AMD ROCm/HIP 后端（`rocm_hip/`，Mode-B）](rocm_hip/README.md)
 - 🔥 [华为昇腾 NPU 原生算子指南 (`ascend_npu/`)](ascend_npu/README_zh.md) · [手搓软件 TMU 攻坚日志与抛砖引玉博客](docs/blog_ascend_npu_zh.md) · [在线视频交互博客](https://www.spatialrt.com/blog/ascend-npu/?lang=zh)
 - 🛠️ [安装](docs/installation.md)
 - 🚀 [快速上手](docs/quickstart.md)

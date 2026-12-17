@@ -30,6 +30,9 @@ spatialrt inspect my_scene_capsule.npz
 
 ## 2. Baking Capsules on Non-RTX GPUs (`A100 / A800 / H100 / H800`)
 
+> **Important — Probe Placement Determines 90% of Visual Fidelity:**  
+> The simple 4×4 grid below is intended **only for open, obstacle-free toy arenas**. For real multi-room interiors, narrow aisles/shelves, tabletop manipulation, or outdoor urban corridors, **do not use blind `np.linspace` grids** — follow the production probe-placement algorithms, resolution formulas, and automated Off-Probe PSNR/SSIM Bake QA Gate in our **[Offline Probe Placement & High-Quality Baking Guide](probe_placement_and_baking_guide.md)** ([简体中文](probe_placement_and_baking_guide_zh.md)).
+
 `tri_colors_rgb`, when supplied, defaults to normalized sRGB. Use
 `color_space="linear"` for already-linear albedo. See the
 [color input contract](color_management.md) before migrating an existing bake.
@@ -40,7 +43,10 @@ You do **not** need Unreal Engine or an RTX GPU to create Scene Capsules. `bake_
 import numpy as np
 from spatialrt import load_obj_or_stl_mesh, bake_capsule_from_mesh_gpu
 
-verts_m, tris = load_obj_or_stl_mesh("warehouse_floor.obj")
+verts_m, tris = load_obj_or_stl_mesh("open_arena_floor.obj")
+# Toy open-arena example only; for real indoor/outdoor/tabletop scenes,
+# use the ESDF / Z-weighted 3D FPS / depth-push-out placement algorithms in
+# docs/probe_placement_and_baking_guide.md.
 probes_m = np.array(
     [[x, y, 1.2] for x in np.linspace(-6.0, 6.0, 4) for y in np.linspace(-6.0, 6.0, 4)],
     dtype=np.float32,
