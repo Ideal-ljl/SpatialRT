@@ -13,7 +13,7 @@ SPDX-License-Identifier: Apache-2.0
 <p align="center"><b>Photorealistic embodied interaction at a million FPS, without a graphics pipeline</b></p>
 
 <p align="center">
-🌐&nbsp;<a href="https://spatialrt.com">Website</a> &nbsp;&nbsp; 📄&nbsp;<a href="https://arxiv.org/abs/2612.14607">Paper</a> &nbsp;&nbsp; 🤗&nbsp;<a href="https://huggingface.co/papers/2612.14607">Hugging Face</a> &nbsp;&nbsp; 💬&nbsp;<a href="https://discord.gg/b6hfTtGtDU"><b>Discord</b></a> &nbsp;&nbsp; 🟢&nbsp;<a href="#community"><b>WeChat / 微信群</b></a> &nbsp;&nbsp; 🔥&nbsp;<a href="ascend_npu/README.md">Huawei Ascend NPU</a> &nbsp;&nbsp; 📝&nbsp;<a href="https://www.spatialrt.com/blog/ascend-npu/">Ascend Blog</a> &nbsp;&nbsp; 📚&nbsp;<a href="docs/README.md">Documentation</a> &nbsp;&nbsp; 🌏&nbsp;<a href="README_zh.md">简体中文</a>
+🌐&nbsp;<a href="https://spatialrt.com">Website</a> &nbsp;&nbsp; 📄&nbsp;<a href="https://arxiv.org/abs/2612.14607">Paper</a> &nbsp;&nbsp; 🤗&nbsp;<a href="https://huggingface.co/papers/2612.14607">Hugging Face</a> &nbsp;&nbsp; 💬&nbsp;<a href="https://discord.gg/b6hfTtGtDU"><b>Discord</b></a> &nbsp;&nbsp; 🟢&nbsp;<a href="#community"><b>WeChat / 微信群</b></a> &nbsp;&nbsp; 🔥&nbsp;<a href="ascend_npu/README.md">Huawei Ascend NPU</a> &nbsp;&nbsp; 🟥&nbsp;<a href="rocm_hip/README.md">ROCm/HIP (Mode-B)</a> &nbsp;&nbsp; 📝&nbsp;<a href="https://www.spatialrt.com/blog/ascend-npu/">Ascend Blog</a> &nbsp;&nbsp; 📚&nbsp;<a href="docs/README.md">Documentation</a> &nbsp;&nbsp; 🌏&nbsp;<a href="README_zh.md">简体中文</a>
 </p>
 
 <p align="center">

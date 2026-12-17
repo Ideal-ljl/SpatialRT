@@ -47,6 +47,10 @@ benchmarks/results/
 # Kernel source copied into wheels at build time and prebuilt kernels (the source lives in csrc/)
 spatialrt/_csrc/
 spatialrt/_bin/
+rocm_hip/_include/
+rocm_hip/_lib/
+rocm_hip/.build-fingerprint.json*
+rocm_hip/.build.lock
 
 # Local environments and generated benchmark/video outputs
 .venv/
